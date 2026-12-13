@@ -1,0 +1,28 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": "0 days",
+    "labels": ["security"]
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on monday"]
+  },
+  "automerge": false,
+  "packageRules": [
+    {
+      "description": "Group non-major dependency updates weekly without auto-merge",
+      "matchUpdateTypes": ["minor", "patch", "pinDigest"],
+      "groupName": "non-major dependencies",
+      "schedule": ["before 6am on monday"],
+      "automerge": false
+    }
+  ]
+}
