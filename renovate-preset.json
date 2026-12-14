@@ -6,22 +6,47 @@
   ],
   "minimumReleaseAge": "7 days",
   "internalChecksFilter": "strict",
+  "prConcurrentLimit": 5,
+  "automerge": false,
+  "automergeType": "pr",
+  "platformAutomerge": true,
   "vulnerabilityAlerts": {
     "enabled": true,
     "minimumReleaseAge": "0 days",
-    "labels": ["security"]
+    "labels": ["security"],
+    "automerge": true
   },
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 6am on monday"]
+    "schedule": ["before 6am on monday"],
+    "automerge": true
   },
-  "automerge": false,
   "packageRules": [
     {
-      "description": "Group non-major dependency updates weekly without auto-merge",
+      "description": "Group and auto-merge non-major app, container, and GitHub Actions updates weekly when required CI checks pass",
+      "matchManagers": [
+        "npm",
+        "pep621",
+        "pip_requirements",
+        "poetry",
+        "github-actions",
+        "dockerfile"
+      ],
       "matchUpdateTypes": ["minor", "patch", "pinDigest"],
       "groupName": "non-major dependencies",
       "schedule": ["before 6am on monday"],
+      "automerge": true
+    },
+    {
+      "description": "Keep Terraform provider and module updates grouped and manually reviewed",
+      "matchManagers": ["terraform", "terraform-version"],
+      "groupName": "terraform dependencies",
+      "schedule": ["before 6am on monday"],
+      "automerge": false
+    },
+    {
+      "description": "Always require human review for major version updates",
+      "matchUpdateTypes": ["major"],
       "automerge": false
     }
   ]
