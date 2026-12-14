@@ -23,119 +23,228 @@ on:
         type: boolean
         required: false
         default: false
+      upload_artifacts:
+        description: "Upload 1-day machine-readable scan report artifacts on eligible default-branch runs for downstream security-upload.yml."
+        type: boolean
+        required: false
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   gitleaks:
     name: gitleaks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     continue-on-error: ${{ !inputs.fail_on_findings }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install and run gitleaks
         run: |
           set -euo pipefail
+          mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          /tmp/gitleaks git --redact --verbose --exit-code 1
+          rc=0
+          /tmp/gitleaks git --redact --verbose --exit-code 1 --report-format json --report-path /tmp/secops-reports/gitleaks.json || rc=$?
+          if [ "$rc" -eq 0 ] && [ ! -s /tmp/secops-reports/gitleaks.json ]; then
+            printf '[]\n' > /tmp/secops-reports/gitleaks.json
+          elif [ ! -s /tmp/secops-reports/gitleaks.json ] || ! jq empty /tmp/secops-reports/gitleaks.json >/dev/null 2>&1; then
+            rm -f /tmp/secops-reports/gitleaks.json
+          fi
+          exit "$rc"
+      - name: Upload gitleaks report artifact
+        if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: secops-report-gitleaks
+          path: /tmp/secops-reports/gitleaks.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   osv-scanner:
     name: osv-scanner
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     continue-on-error: ${{ !inputs.fail_on_findings }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install and run osv-scanner
         run: |
           set -euo pipefail
+          mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/osv-scanner "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64"
-          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee  /tmp/osv-scanner" | sha256sum -c -
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  /tmp/osv-scanner" | sha256sum -c -
           chmod +x /tmp/osv-scanner
-          /tmp/osv-scanner scan source -r --allow-no-lockfiles .
+          rc=0
+          /tmp/osv-scanner scan source -r --allow-no-lockfiles --format json --output /tmp/secops-reports/osv.json . || rc=$?
+          if [ "$rc" -eq 0 ] && [ ! -s /tmp/secops-reports/osv.json ]; then
+            printf '{"results":[]}\n' > /tmp/secops-reports/osv.json
+          elif [ ! -s /tmp/secops-reports/osv.json ] || ! jq empty /tmp/secops-reports/osv.json >/dev/null 2>&1; then
+            rm -f /tmp/secops-reports/osv.json
+          fi
+          exit "$rc"
+      - name: Upload osv-scanner report artifact
+        if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: secops-report-osv
+          path: /tmp/secops-reports/osv.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   ruff-security:
     name: ruff-security
     if: inputs.run_python
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     continue-on-error: ${{ !inputs.fail_on_findings }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install and run ruff S rules
         run: |
           set -euo pipefail
-          if ! find . -name '*.py' -not -path './.git/*' | grep -q .; then
+          if [ -z "$(find . -name '*.py' -not -path './.git/*' -print -quit)" ]; then
             echo "No Python files found; skipping ruff."
             exit 0
           fi
+          mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/ruff.tar.gz "https://github.com/astral-sh/ruff/releases/download/0.17.6/ruff-x86_64-unknown-linux-gnu.tar.gz"
           echo "94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3  /tmp/ruff.tar.gz" | sha256sum -c -
           tar -xzf /tmp/ruff.tar.gz -C /tmp --strip-components=1
-          /tmp/ruff check --select S .
+          rc=0
+          /tmp/ruff check --select S --output-format sarif --output-file /tmp/secops-reports/ruff.sarif.json . || rc=$?
+          if [ ! -s /tmp/secops-reports/ruff.sarif.json ] || ! jq empty /tmp/secops-reports/ruff.sarif.json >/dev/null 2>&1; then
+            rm -f /tmp/secops-reports/ruff.sarif.json
+          fi
+          exit "$rc"
+      - name: Upload ruff report artifact
+        if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: secops-report-ruff
+          path: /tmp/secops-reports/ruff.sarif.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   opengrep:
     name: opengrep
     if: inputs.run_python || inputs.run_node
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     continue-on-error: ${{ !inputs.fail_on_findings }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install and run opengrep
         run: |
           set -euo pipefail
-          if ! find . \( -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' | grep -q .; then
+          if [ -z "$(find . \( -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' -print -quit)" ]; then
             echo "No Python or JS/TS files found; skipping opengrep."
             exit 0
           fi
+          mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/opengrep "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86"
           echo "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974  /tmp/opengrep" | sha256sum -c -
           chmod +x /tmp/opengrep
-          /tmp/opengrep scan --config auto --error .
+          rc=0
+          /tmp/opengrep scan --config auto --error --sarif-output=/tmp/secops-reports/opengrep.sarif.json . || rc=$?
+          if [ ! -s /tmp/secops-reports/opengrep.sarif.json ] || ! jq empty /tmp/secops-reports/opengrep.sarif.json >/dev/null 2>&1; then
+            rm -f /tmp/secops-reports/opengrep.sarif.json
+          fi
+          exit "$rc"
+      - name: Upload opengrep report artifact
+        if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: secops-report-opengrep
+          path: /tmp/secops-reports/opengrep.sarif.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   trivy-config:
     name: trivy-config
     if: inputs.run_terraform
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     continue-on-error: ${{ !inputs.fail_on_findings }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install and run trivy config
         run: |
           set -euo pipefail
+          mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy.tar.gz" | sha256sum -c -
           tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
-          /tmp/trivy config --severity HIGH,CRITICAL --exit-code 1 .
+          rc=0
+          /tmp/trivy config --severity HIGH,CRITICAL --exit-code 1 --format json --output /tmp/secops-reports/trivy-config.json . || rc=$?
+          if [ ! -s /tmp/secops-reports/trivy-config.json ] || ! jq empty /tmp/secops-reports/trivy-config.json >/dev/null 2>&1; then
+            rm -f /tmp/secops-reports/trivy-config.json
+          fi
+          exit "$rc"
+      - name: Upload trivy-config report artifact
+        if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: secops-report-trivy-config
+          path: /tmp/secops-reports/trivy-config.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   zizmor:
     name: zizmor
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     continue-on-error: ${{ !inputs.fail_on_findings }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install and run zizmor
         run: |
           set -euo pipefail
-          if [ ! -d ".github/workflows" ]; then
-            echo "No .github/workflows directory found; skipping zizmor."
+          if [ ! -d ".github/workflows" ] || [ -z "$(find .github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) -print -quit)" ]; then
+            echo "No workflow files found under .github/workflows; skipping zizmor."
             exit 0
           fi
+          mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/zizmor.tar.gz "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
           echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  /tmp/zizmor.tar.gz" | sha256sum -c -
           tar -xzf /tmp/zizmor.tar.gz -C /tmp zizmor
-          /tmp/zizmor .github/workflows
+          sarif_rc=0
+          /tmp/zizmor --format sarif .github/workflows > /tmp/secops-reports/zizmor.sarif.json || sarif_rc=$?
+          if [ ! -s /tmp/secops-reports/zizmor.sarif.json ] || ! jq -e '.runs | type == "array"' /tmp/secops-reports/zizmor.sarif.json >/dev/null 2>&1; then
+            rm -f /tmp/secops-reports/zizmor.sarif.json
+          fi
+          plain_rc=0
+          /tmp/zizmor .github/workflows || plain_rc=$?
+          if [ "$sarif_rc" -ne 0 ]; then
+            exit "$sarif_rc"
+          fi
+          exit "$plain_rc"
+      - name: Upload zizmor report artifact
+        if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: secops-report-zizmor
+          path: /tmp/secops-reports/zizmor.sarif.json
+          retention-days: 1
+          if-no-files-found: ignore
