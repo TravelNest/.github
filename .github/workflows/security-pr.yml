@@ -91,6 +91,22 @@ jobs:
           elif [ ! -s /tmp/secops-reports/osv.json ] || ! jq empty /tmp/secops-reports/osv.json >/dev/null 2>&1; then
             rm -f /tmp/secops-reports/osv.json
           fi
+          if [ -s /tmp/secops-reports/osv.json ]; then
+            ws_prefix="${GITHUB_WORKSPACE:-$PWD}"
+            ws_prefix="${ws_prefix%/}/"
+            pwd_prefix="$(pwd -P)"
+            pwd_prefix="${pwd_prefix%/}/"
+            jq --arg ws "$ws_prefix" --arg pwd "$pwd_prefix" '
+              if (.results | type) == "array" then
+                .results |= map(
+                  if (.source | type) == "object" and (.source.path | type) == "string" then
+                    .source.path |= (ltrimstr($ws) | ltrimstr($pwd))
+                  else . end
+                )
+              else . end
+            ' /tmp/secops-reports/osv.json > /tmp/secops-reports/osv.json.tmp
+            mv /tmp/secops-reports/osv.json.tmp /tmp/secops-reports/osv.json
+          fi
           exit "$rc"
       - name: Upload osv-scanner report artifact
         if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
@@ -127,6 +143,42 @@ jobs:
           /tmp/ruff check --select S --output-format sarif --output-file /tmp/secops-reports/ruff.sarif.json . || rc=$?
           if [ ! -s /tmp/secops-reports/ruff.sarif.json ] || ! jq empty /tmp/secops-reports/ruff.sarif.json >/dev/null 2>&1; then
             rm -f /tmp/secops-reports/ruff.sarif.json
+          fi
+          if [ -s /tmp/secops-reports/ruff.sarif.json ]; then
+            ws_prefix="${GITHUB_WORKSPACE:-$PWD}"
+            ws_prefix="${ws_prefix%/}/"
+            pwd_prefix="$(pwd -P)"
+            pwd_prefix="${pwd_prefix%/}/"
+            jq --arg file_ws "file://${ws_prefix}" --arg file_pwd "file://${pwd_prefix}" \
+               --arg ws "$ws_prefix" --arg pwd "$pwd_prefix" '
+              def strip_prefix: ltrimstr($file_ws) | ltrimstr($file_pwd) | ltrimstr($ws) | ltrimstr($pwd);
+              def clean_locs: map(
+                if (.physicalLocation | type) == "object"
+                   and (.physicalLocation.artifactLocation | type) == "object"
+                   and (.physicalLocation.artifactLocation.uri | type) == "string"
+                then
+                  .physicalLocation.artifactLocation.uri |= strip_prefix
+                else . end
+              );
+              if (.runs | type) == "array" then
+                .runs |= map(
+                  (if (.results | type) == "array" then
+                    .results |= map(
+                      (if (.locations | type) == "array" then .locations |= clean_locs else . end)
+                      | (if (.relatedLocations | type) == "array" then .relatedLocations |= clean_locs else . end)
+                    )
+                  else . end)
+                  | (if (.artifacts | type) == "array" then
+                      .artifacts |= map(
+                        if (.location | type) == "object" and (.location.uri | type) == "string" then
+                          .location.uri |= strip_prefix
+                        else . end
+                      )
+                    else . end)
+                )
+              else . end
+            ' /tmp/secops-reports/ruff.sarif.json > /tmp/secops-reports/ruff.sarif.json.tmp
+            mv /tmp/secops-reports/ruff.sarif.json.tmp /tmp/secops-reports/ruff.sarif.json
           fi
           exit "$rc"
       - name: Upload ruff report artifact
