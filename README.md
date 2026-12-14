@@ -2,34 +2,121 @@
 
 Shared GitHub organization templates, reusable CI workflows, and Renovate presets.
 
-## Reusable PR security workflow
+## Reusable security workflows (`security-pr.yml` and `security-upload.yml`)
 
-Call `.github/workflows/security-pr.yml` from any repository pull-request workflow, pinned by commit SHA:
+Security scanning and S3 report ingestion are split across two reusable workflows:
+
+- `.github/workflows/security-pr.yml` runs six SHA256-verified security scanners (`gitleaks`, `osv-scanner`, `ruff` `S` rules, `opengrep`, `trivy config`, and `zizmor`) using strictly `contents: read` permissions (zero `id-token: write`). On eligible default-branch runs when `upload_artifacts: true`, each scanner uploads a 1-day machine-readable JSON/SARIF workflow artifact.
+- `.github/workflows/security-upload.yml` downloads those scan report artifacts, authenticates to AWS via OIDC (`id-token: write`), and writes each non-empty report to the SecOps S3 inbox (`tn-sec-inbox-038233125622`) for automated ingestion into DefectDojo.
+
+### Why two separate reusable workflows?
+
+GitHub Actions statically validates every nested job's `permissions:` against the calling job's `permissions:` **before** evaluating any `if:` condition. If an `id-token: write` upload job were placed inside `security-pr.yml`, every `contents: read`-only caller (including pull-request workflows) would fail immediately at startup with `startup_failure`.
+
+Splitting scanning (`security-pr.yml`, `contents: read` only) from OIDC upload (`security-upload.yml`, `id-token: write` only) guarantees pull requests and forks never hold AWS OIDC permissions, keeps `contents: read`-only callers working cleanly, and lets default-branch and scheduled runs chain `security-upload` directly after `security-pr` without re-running scanners.
+
+### Chained two-job caller pattern
+
+Pin both reusable workflow references to a verified 40-character commit SHA of `TravelNest/.github` (never a mutable branch or tag):
 
 ```yaml
 name: security
 
 on:
   pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  security:
+  security-pr:
+    permissions:
+      contents: read
     uses: TravelNest/.github/.github/workflows/security-pr.yml@<40-char-sha>
     with:
-      run_python: true
-      run_node: false
-      run_terraform: true
+      run_python: false
+      run_node: true
+      run_terraform: false
       fail_on_findings: false
+      upload_artifacts: true
+
+  security-upload:
+    needs: [security-pr]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+    permissions:
+      id-token: write # Required for AWS OIDC federation to upload scan reports to S3
+    uses: TravelNest/.github/.github/workflows/security-upload.yml@<40-char-sha>
+    with:
+      aws_role_arn: arn:aws:iam::038233125622:role/workloads/secops/production/ci-ingest-<repo>
+      s3_inbox_bucket: tn-sec-inbox-038233125622
+      tier: non-pci
+      aws_account_id: "901809178720"
+      environment: production
 ```
 
-Each scanner runs with zero secrets and verifies its release binary against a pinned SHA256 checksum (`gitleaks`, `osv-scanner`, `ruff` `S` rules, `opengrep`, `trivy config`, and `zizmor`). Set `fail_on_findings: true` once observe mode is clean.
+Adjust `push.branches` to match your repository's default branch (`main` or `master`). Even with `upload_artifacts: true`, `security-pr.yml` only uploads 1-day artifacts on `schedule` runs or on `push`/`workflow_dispatch` runs targeting the repository's default branch (never on `pull_request` or `pull_request_target`). Inside `security-upload.yml`, the `upload-reports` job enforces the same default-branch/schedule defense-in-depth gate before requesting AWS OIDC credentials.
+
+If a repository only needs PR scanning without S3 ingestion, omit the `security-upload` job and set `upload_artifacts: false` (the default).
+
+### Inputs
+
+#### `security-pr.yml`
+
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `run_python` | boolean | `true` | Run `ruff` `S` security rules (and `opengrep`) when `*.py` files exist. |
+| `run_node` | boolean | `false` | Run `opengrep` when JS/TS files exist (`osv-scanner` scans lockfiles automatically). |
+| `run_terraform` | boolean | `true` | Run `trivy config` (`HIGH`, `CRITICAL`) on Terraform and Dockerfiles. |
+| `fail_on_findings` | boolean | `false` | Observe mode when `false` (`continue-on-error: true`); enforce mode when `true`. |
+| `upload_artifacts` | boolean | `false` | Upload 1-day scan report artifacts on eligible default-branch/schedule runs for `security-upload.yml`. |
+
+#### `security-upload.yml`
+
+| Input | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `aws_role_arn` | string | yes | — | Write-only OIDC IAM role ARN in `038233125622` (`ci-ingest-<repo>`). |
+| `s3_inbox_bucket` | string | no | `tn-sec-inbox-038233125622` | Target S3 inbox bucket for `s3-importer`. |
+| `tier` | string | no | `non-pci` | Data classification tier (`non-pci` or `pci`). |
+| `aws_account_id` | string | no | `""` | Optional 12-digit AWS account ID for DefectDojo engagement naming (`<account_id>:<environment>`). |
+| `environment` | string | no | `production` | Target environment name for DefectDojo engagement naming. |
+
+### Observe mode vs enforce mode
+
+- **Observe mode (`fail_on_findings: false`)**: Scan jobs run with `continue-on-error: true` so existing findings do not block merges while teams baseline and triage issues in DefectDojo.
+- **Enforce mode (`fail_on_findings: true`)**: Scan jobs fail the workflow whenever findings are detected.
+- In both modes, scan report artifacts are uploaded even when a scanner exits non-zero (findings present), and `security-upload` uses `!cancelled()` so findings are still uploaded to S3 on eligible default-branch and scheduled runs.
+
+### Report artifacts, S3 keys, and write-only KMS upload
+
+On eligible default-branch and scheduled runs, each scanner emits a validated machine-readable JSON/SARIF report into `/tmp/secops-reports/`, uploads it as a 1-day workflow artifact, and `security-upload.yml` writes each non-empty regular report file to S3 under `<tier>/<repo>/<filename>` using single-part `aws s3api put-object --server-side-encryption aws:kms`:
+
+| Scanner job | Artifact name | S3 key | `scanner` metadata | `test_title` metadata |
+| --- | --- | --- | --- | --- |
+| `gitleaks` | `secops-report-gitleaks` | `<tier>/<repo>/gitleaks.json` | `gitleaks` | `gitleaks-scan` |
+| `osv-scanner` | `secops-report-osv` | `<tier>/<repo>/osv.json` | `osv` | `osv-scanner` |
+| `ruff-security` | `secops-report-ruff` | `<tier>/<repo>/ruff.sarif.json` | `ruff` | `ruff-sarif` |
+| `opengrep` | `secops-report-opengrep` | `<tier>/<repo>/opengrep.sarif.json` | `opengrep` | `opengrep-sast` |
+| `trivy-config` | `secops-report-trivy-config` | `<tier>/<repo>/trivy-config.json` | `trivy` | `trivy-config` |
+| `zizmor` | `secops-report-zizmor` | `<tier>/<repo>/zizmor.sarif.json` | `zizmor` | `zizmor-sarif` |
+
+Using single-part `aws s3api put-object` (rather than `aws s3 cp`) enforces a strict write-only IAM boundary: the OIDC ingest role only needs `s3:PutObject` on its `<tier>/<repo>/*` prefix plus `kms:GenerateDataKey` and `kms:Encrypt` on the inbox KMS key, with **zero `kms:Decrypt`** (and zero `s3:GetObject`, `s3:ListBucket`, or `s3:DeleteObject`). High-level `aws s3 cp` automatically switches to multipart uploads on objects of 8 MiB or larger, which requires `kms:Decrypt` on SSE-KMS buckets; `aws s3api put-object` guarantees single-part uploads up to 5 GiB without needing decrypt permissions. All uploads specify `--server-side-encryption aws:kms` to satisfy the bucket's `DenyUnencryptedUploads` policy.
+
+## Pinning by 40-character commit SHA
+
+Every GitHub Action and reusable workflow reference must be pinned to a full 40-character commit SHA (never a tag or branch name). Resolve the current `master` commit SHA of `TravelNest/.github` before adding or updating a caller workflow:
+
+```bash
+gh api repos/TravelNest/.github/commits/master --jq '.sha'
+```
 
 ## Shared Renovate preset
 
-Add a `renovate.json` file at the root of each repository extending the organization preset:
+Add a `renovate.json` file at the root of each repository extending the organization preset using the explicit `//` file path syntax:
 
 ```json
 {
@@ -40,4 +127,4 @@ Add a `renovate.json` file at the root of each repository extending the organiza
 }
 ```
 
-The preset enforces a 7-day cooldown (`minimumReleaseAge`) on routine updates, zero cooldown on vulnerability alerts, weekly grouped patch and minor updates, SHA pinning for GitHub Actions, and `automerge: false`.
+The preset enforces a 7-day cooldown (`minimumReleaseAge`) on routine updates, zero cooldown on vulnerability alerts, weekly grouped patch and minor updates, 40-character SHA pinning for GitHub Actions, and `automerge: false`.

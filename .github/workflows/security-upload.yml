@@ -1,0 +1,148 @@
+name: security-upload
+
+on:
+  workflow_call:
+    inputs:
+      aws_role_arn:
+        description: "Write-only IAM role ARN in 038233125622 for OIDC S3 upload (e.g., arn:aws:iam::038233125622:role/workloads/secops/production/ci-ingest-<repo>)."
+        type: string
+        required: true
+      s3_inbox_bucket:
+        description: "Target S3 inbox bucket for DefectDojo ingestion."
+        type: string
+        required: false
+        default: "tn-sec-inbox-038233125622"
+      tier:
+        description: "Data classification tier (non-pci or pci)."
+        type: string
+        required: false
+        default: "non-pci"
+      aws_account_id:
+        description: "Optional 12-digit AWS account ID for DefectDojo engagement naming (<account_id>:<env>)."
+        type: string
+        required: false
+        default: ""
+      environment:
+        description: "Target environment name for DefectDojo engagement naming."
+        type: string
+        required: false
+        default: "production"
+
+permissions: {}
+
+jobs:
+  upload-reports:
+    name: upload-reports
+    if: ${{ !cancelled() && inputs.aws_role_arn != '' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Required for AWS OIDC federation to upload scan reports to S3
+    steps:
+      - name: Download scan report artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: secops-report-*
+          path: /tmp/secops-reports
+          merge-multiple: true
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: eu-west-1
+      - name: Upload scan reports to S3 inbox
+        env:
+          S3_INBOX_BUCKET: ${{ inputs.s3_inbox_bucket }}
+          TIER: ${{ inputs.tier }}
+          AWS_ACCOUNT_ID: ${{ inputs.aws_account_id }}
+          TARGET_ENV: ${{ inputs.environment }}
+          GITHUB_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          BUILD_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${GITHUB_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]{1,100}$ ]]; then
+            echo "::error::Invalid repository '${GITHUB_REPO}'."
+            exit 1
+          fi
+          REPO_NAME="${GITHUB_REPO#*/}"
+          if [[ ! "${REPO_NAME}" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || [[ "${REPO_NAME}" == "." ]] || [[ "${REPO_NAME}" == ".." ]] || [[ "${REPO_NAME}" == *".."* ]]; then
+            echo "::error::Invalid repository name '${REPO_NAME}'."
+            exit 1
+          fi
+          if [[ ! "${TIER}" =~ ^(non-pci|pci)$ ]]; then
+            echo "::error::Invalid tier '${TIER}'. Expected 'non-pci' or 'pci'."
+            exit 1
+          fi
+          if [[ -n "${AWS_ACCOUNT_ID}" && ! "${AWS_ACCOUNT_ID}" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::Invalid aws_account_id '${AWS_ACCOUNT_ID}'. Expected 12 digits or empty."
+            exit 1
+          fi
+          if [[ ! "${TARGET_ENV}" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo "::error::Invalid environment '${TARGET_ENV}'."
+            exit 1
+          fi
+          if [[ ! "${S3_INBOX_BUCKET}" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || [[ "${S3_INBOX_BUCKET}" == *".."* ]]; then
+            echo "::error::Invalid s3_inbox_bucket '${S3_INBOX_BUCKET}'."
+            exit 1
+          fi
+
+          SCAN_DATE="$(date -u +%Y-%m-%d)"
+          REPORTS=(
+            "gitleaks.json|gitleaks|gitleaks-scan"
+            "osv.json|osv|osv-scanner"
+            "ruff.sarif.json|ruff|ruff-sarif"
+            "opengrep.sarif.json|opengrep|opengrep-sast"
+            "trivy-config.json|trivy|trivy-config"
+            "zizmor.sarif.json|zizmor|zizmor-sarif"
+          )
+
+          uploaded=0
+          for entry in "${REPORTS[@]}"; do
+            IFS='|' read -r file scanner test_title <<< "${entry}"
+            report_path="/tmp/secops-reports/${file}"
+            if ! { [ -f "${report_path}" ] && [ ! -L "${report_path}" ] && [ -s "${report_path}" ]; }; then
+              echo "Skipping ${file} (not a regular non-empty file)."
+              continue
+            fi
+
+            metadata_json="$(jq -cn \
+              --arg repository "${GITHUB_REPO}" \
+              --arg tier "${TIER}" \
+              --arg environment "${TARGET_ENV}" \
+              --arg commit_hash "${COMMIT_SHA}" \
+              --arg branch_tag "${BRANCH_NAME}" \
+              --arg build_id "${BUILD_ID}" \
+              --arg scm_url "https://github.com/${GITHUB_REPO}" \
+              --arg scan_date "${SCAN_DATE}" \
+              --arg scanner "${scanner}" \
+              --arg test_title "${test_title}" \
+              --arg account_id "${AWS_ACCOUNT_ID}" \
+              '{
+                repository: $repository,
+                tier: $tier,
+                environment: $environment,
+                commit_hash: $commit_hash,
+                branch_tag: $branch_tag,
+                build_id: $build_id,
+                scm_url: $scm_url,
+                scan_date: $scan_date,
+                scanner: $scanner,
+                test_title: $test_title
+              } + (if $account_id != "" then {account_id: $account_id} else {} end)'
+            )"
+
+            s3_key="${TIER}/${REPO_NAME}/${file}"
+            aws s3api put-object \
+              --bucket "${S3_INBOX_BUCKET}" \
+              --key "${s3_key}" \
+              --body "${report_path}" \
+              --content-type "application/json" \
+              --server-side-encryption "aws:kms" \
+              --metadata "${metadata_json}" >/dev/null
+            echo "Uploaded s3://${S3_INBOX_BUCKET}/${s3_key} (scanner=${scanner}, test_title=${test_title})"
+            uploaded=$((uploaded + 1))
+          done
+
+          echo "Uploaded ${uploaded} scan report(s) to s3://${S3_INBOX_BUCKET}/${TIER}/${REPO_NAME}/"
