@@ -93,7 +93,7 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 
 ### Pull requests fail only on new findings
 
-On `pull_request` and `pull_request_target` events, each scanner job fails only on findings that the pull request adds. Findings that are already on the base commit (`github.event.pull_request.base.sha`) do not fail the job. They stay visible in DefectDojo through the default-branch and scheduled runs, which still scan the whole repository.
+On `pull_request` events, each scanner job fails only on findings that the pull request adds, counting each instance. `pull_request_target` is not supported and fails every scanner job, because its checkout is the base branch. Findings that are already on the base commit (`github.event.pull_request.base.sha`) do not fail the job. They stay visible in DefectDojo through the default-branch and scheduled runs, which still scan the whole repository.
 
 | Scanner job | How a pull request is compared with its base |
 | --- | --- |

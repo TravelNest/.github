@@ -45,11 +45,17 @@ jobs:
           persist-credentials: false
       - name: Install and run gitleaks
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR_TARGET" = "true" ]; then
+            # Checkout here is the base branch, so a new-findings comparison would always pass.
+            echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
+            exit 1
+          fi
           # On a pull request, scan only the commits that the pull request adds.
           log_opts=()
           if [ "$IS_PR" = "true" ]; then
@@ -68,6 +74,14 @@ jobs:
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           rc=0
           /tmp/gitleaks git "${log_opts[@]}" --redact --verbose --exit-code 1 --report-format json --report-path /tmp/secops-reports/gitleaks.json || rc=$?
+          if [ "$IS_PR" = "true" ] && [ "$rc" -le 1 ]; then
+            # Commit-by-commit scans skip secrets added while resolving a merge commit.
+            diff_rc=0
+            git diff -U0 "$PR_BASE_SHA" HEAD | /tmp/gitleaks stdin --redact --exit-code 1 || diff_rc=$?
+            if [ "$diff_rc" -gt "$rc" ]; then
+              rc=$diff_rc
+            fi
+          fi
           if [ "$rc" -eq 0 ] && [ ! -s /tmp/secops-reports/gitleaks.json ]; then
             printf '[]\n' > /tmp/secops-reports/gitleaks.json
           elif [ ! -s /tmp/secops-reports/gitleaks.json ] || ! jq empty /tmp/secops-reports/gitleaks.json >/dev/null 2>&1; then
@@ -92,14 +106,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - name: Install and run osv-scanner
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR_TARGET" = "true" ]; then
+            # Checkout here is the base branch, so a new-findings comparison would always pass.
+            echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
+            exit 1
+          fi
           if [ "$IS_PR" = "true" ]; then
             if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
               echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
@@ -152,12 +172,19 @@ jobs:
             exit 1
           fi
           osv_keys='.results[]?.packages[]? | .package as $p | .vulnerabilities[]? | [$p.ecosystem, $p.name, .id] | join(" ")'
-          jq -r "$osv_keys" /tmp/secops-reports/osv.json | sort -u > /tmp/secops-head.keys
-          jq -r "$osv_keys" /tmp/secops-base-osv.json | sort -u > /tmp/secops-base.keys
+          jq -r "$osv_keys" /tmp/secops-reports/osv.json | sort > /tmp/secops-head.keys
+          jq -r "$osv_keys" /tmp/secops-base-osv.json | sort > /tmp/secops-base.keys
+          if [ "$rc" -eq 1 ] && [ ! -s /tmp/secops-head.keys ]; then
+            echo "::error::osv-scanner reported findings but none could be read from its report."
+            exit 1
+          fi
           comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
           if [ -s /tmp/secops-new.keys ]; then
             echo "::error::osv-scanner found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            stop_token="$(openssl rand -hex 16)"
+            echo "::stop-commands::${stop_token}"
             cat /tmp/secops-new.keys
+            echo "::${stop_token}::"
             exit 1
           fi
           echo "osv-scanner: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
@@ -181,14 +208,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - name: Install and run ruff S rules
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR_TARGET" = "true" ]; then
+            # Checkout here is the base branch, so a new-findings comparison would always pass.
+            echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
+            exit 1
+          fi
           if [ -z "$(find . -name '*.py' -not -path './.git/*' -print -quit)" ]; then
             echo "No Python files found; skipping ruff."
             exit 0
@@ -265,14 +298,21 @@ jobs:
               | select(((.suppressions // []) | length) == 0)
               | [(.ruleId // ""), ((.locations[0]?.physicalLocation.artifactLocation.uri // "") | ltrimstr("file://") | ltrimstr($dir))]
               | join(" ")
-            ' "$1" | sort -u
+            ' "$1" | sort
           }
           sarif_keys /tmp/secops-reports/ruff.sarif.json "$(pwd -P)/" > /tmp/secops-head.keys
           sarif_keys /tmp/secops-base-ruff.sarif.json "$(cd /tmp/secops-base && pwd -P)/" > /tmp/secops-base.keys
+          if [ "$rc" -eq 1 ] && [ ! -s /tmp/secops-head.keys ]; then
+            echo "::error::ruff reported findings but none could be read from its report."
+            exit 1
+          fi
           comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
           if [ -s /tmp/secops-new.keys ]; then
             echo "::error::ruff found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            stop_token="$(openssl rand -hex 16)"
+            echo "::stop-commands::${stop_token}"
             cat /tmp/secops-new.keys
+            echo "::${stop_token}::"
             exit 1
           fi
           echo "ruff: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
@@ -296,14 +336,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - name: Install and run opengrep
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR_TARGET" = "true" ]; then
+            # Checkout here is the base branch, so a new-findings comparison would always pass.
+            echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
+            exit 1
+          fi
           if [ -z "$(find . \( -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' -print -quit)" ]; then
             echo "No Python or JS/TS files found; skipping opengrep."
             exit 0
@@ -346,14 +392,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - name: Install and run trivy config
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR_TARGET" = "true" ]; then
+            # Checkout here is the base branch, so a new-findings comparison would always pass.
+            echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
+            exit 1
+          fi
           if [ "$IS_PR" = "true" ]; then
             if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
               echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
@@ -384,13 +436,20 @@ jobs:
             echo "::error::trivy failed on the base commit with exit code ${base_rc} or wrote no valid report."
             exit 1
           fi
-          trivy_keys='.Results[]? | .Target as $t | .Misconfigurations[]? | select((.Status // "FAIL") == "FAIL") | [.ID, $t] | join(" ")'
-          jq -r "$trivy_keys" /tmp/secops-reports/trivy-config.json | sort -u > /tmp/secops-head.keys
-          jq -r "$trivy_keys" /tmp/secops-base-trivy-config.json | sort -u > /tmp/secops-base.keys
+          trivy_keys='.Results[]? | .Target as $t | .Misconfigurations[]? | select((.Status // "FAIL") == "FAIL") | [.ID, $t, (.CauseMetadata.Resource // "")] | join(" ")'
+          jq -r "$trivy_keys" /tmp/secops-reports/trivy-config.json | sort > /tmp/secops-head.keys
+          jq -r "$trivy_keys" /tmp/secops-base-trivy-config.json | sort > /tmp/secops-base.keys
+          if [ "$rc" -eq 1 ] && [ ! -s /tmp/secops-head.keys ]; then
+            echo "::error::trivy reported findings but none could be read from its report."
+            exit 1
+          fi
           comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
           if [ -s /tmp/secops-new.keys ]; then
             echo "::error::trivy found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            stop_token="$(openssl rand -hex 16)"
+            echo "::stop-commands::${stop_token}"
             cat /tmp/secops-new.keys
+            echo "::${stop_token}::"
             exit 1
           fi
           echo "trivy: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
@@ -413,14 +472,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - name: Install and run zizmor
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR_TARGET" = "true" ]; then
+            # Checkout here is the base branch, so a new-findings comparison would always pass.
+            echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
+            exit 1
+          fi
           if [ ! -d ".github/workflows" ] || [ -z "$(find .github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) -print -quit)" ]; then
             echo "No workflow files found under .github/workflows; skipping zizmor."
             exit 0
@@ -471,14 +536,21 @@ jobs:
               | select(((.suppressions // []) | length) == 0)
               | [(.ruleId // ""), ((.locations[0]?.physicalLocation.artifactLocation.uri // "") | ltrimstr("file://") | ltrimstr($dir))]
               | join(" ")
-            ' "$1" | sort -u
+            ' "$1" | sort
           }
           sarif_keys /tmp/secops-reports/zizmor.sarif.json "$(pwd -P)/" > /tmp/secops-head.keys
           sarif_keys /tmp/secops-base-zizmor.sarif.json "$(cd /tmp/secops-base && pwd -P)/" > /tmp/secops-base.keys
+          if [ "$plain_rc" -ne 0 ] && [ ! -s /tmp/secops-head.keys ]; then
+            echo "::error::zizmor reported findings but none could be read from its report."
+            exit 1
+          fi
           comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
           if [ -s /tmp/secops-new.keys ]; then
             echo "::error::zizmor found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            stop_token="$(openssl rand -hex 16)"
+            echo "::stop-commands::${stop_token}"
             cat /tmp/secops-new.keys
+            echo "::${stop_token}::"
             exit 1
           fi
           echo "zizmor: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
