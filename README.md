@@ -88,8 +88,22 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 ### Observe mode vs enforce mode
 
 - **Observe mode (`fail_on_findings: false`)**: Scan jobs run with `continue-on-error: true` so existing findings do not block merges while teams baseline and triage issues in DefectDojo.
-- **Enforce mode (`fail_on_findings: true`)**: Scan jobs fail the workflow whenever findings are detected.
+- **Enforce mode (`fail_on_findings: true`)**: Scan jobs fail the workflow whenever findings are detected. On pull requests, only new findings count (see below).
 - In both modes, scan report artifacts are uploaded even when a scanner exits non-zero (findings present), and `security-upload` uses `!cancelled()` so findings are still uploaded to S3 on eligible default-branch and scheduled runs.
+
+### Pull requests fail only on new findings
+
+On `pull_request` events that target the repository's default branch, each scanner job fails only on findings that the pull request adds, counting each instance. A pull request into any other branch gets a full scan, because its author chooses that base and changing the base later does not re-run the checks. So stacked pull requests stay red on findings already in the repository. Callers should add `edited` to their `pull_request` types, so that changing a pull request's base re-runs the scan. `pull_request_target` is not supported and fails every scanner job, because its checkout is the base branch. Findings that are already on the base commit (`github.event.pull_request.base.sha`) do not fail the job. They stay visible in DefectDojo through the default-branch and scheduled runs, which still scan the whole repository.
+
+| Scanner job | How a pull request is compared with its base |
+| --- | --- |
+| `gitleaks` | Scans only the pull request's commits (`--log-opts=<base>..<head>`), then the lines the pull request adds (`git diff <base> HEAD`), which also covers lines added while resolving a merge commit. |
+| `opengrep` | Runs with `--baseline-commit <base>`. |
+| `osv-scanner` | Scans the base commit in a separate worktree. A finding is new if its key (ecosystem, package name and vulnerability ID) appears more times than in the base scan. |
+| `ruff-security`, `zizmor` | Scans the base commit in a separate worktree. A finding is new if its key (rule ID and file path) appears more times than in the base scan. |
+| `trivy-config` | Scans the base commit in a separate worktree. A finding is new if its key (check ID, target file and cause resource) appears more times than in the base scan. |
+
+The job fails closed: it fails if the base commit is missing from the checkout, if a scanner errors on either commit, or if a report is not valid JSON. The log lists each new finding. On pull requests the `gitleaks` and `opengrep` reports in `/tmp/secops-reports/` hold only the new findings. These reports are never uploaded from pull requests. Keys carry no line number or version, so a pull request that removes one finding and adds another with the same key passes.
 
 ### Report artifacts, S3 keys, and write-only KMS upload
 
