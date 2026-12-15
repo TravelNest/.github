@@ -49,9 +49,13 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
+          if [ "$IS_PR" = "true" ] && [ "$PR_BASE_REF" != "$DEFAULT_BRANCH" ]; then IS_PR=false; fi
           if [ "$IS_PR_TARGET" = "true" ]; then
             # Checkout here is the base branch, so a new-findings comparison would always pass.
             echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
@@ -79,7 +83,7 @@ jobs:
             # Commit-by-commit scans skip secrets added while resolving a merge commit.
             diff_rc=0
             # Added lines only, so a pull request that deletes a secret passes.
-            git diff -U0 --no-color "$PR_BASE_SHA" HEAD | { grep '^+' || true; } | { grep -v '^+++' || true; } > /tmp/secops-added-lines
+            git diff -U0 --no-color --output-indicator-new='>' "$PR_BASE_SHA" HEAD | { LC_ALL=C grep -a '^>' || true; } | cut -c2- > /tmp/secops-added-lines
             /tmp/gitleaks stdin --redact --verbose --exit-code 1 < /tmp/secops-added-lines || diff_rc=$?
             if [ "$diff_rc" -gt "$rc" ]; then
               rc=$diff_rc
@@ -116,8 +120,12 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
+          if [ "$IS_PR" = "true" ] && [ "$PR_BASE_REF" != "$DEFAULT_BRANCH" ]; then IS_PR=false; fi
           if [ "$IS_PR_TARGET" = "true" ]; then
             # Checkout here is the base branch, so a new-findings comparison would always pass.
             echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
@@ -218,8 +226,12 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
+          if [ "$IS_PR" = "true" ] && [ "$PR_BASE_REF" != "$DEFAULT_BRANCH" ]; then IS_PR=false; fi
           if [ "$IS_PR_TARGET" = "true" ]; then
             # Checkout here is the base branch, so a new-findings comparison would always pass.
             echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
@@ -346,8 +358,12 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
+          if [ "$IS_PR" = "true" ] && [ "$PR_BASE_REF" != "$DEFAULT_BRANCH" ]; then IS_PR=false; fi
           if [ "$IS_PR_TARGET" = "true" ]; then
             # Checkout here is the base branch, so a new-findings comparison would always pass.
             echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
@@ -402,8 +418,12 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
+          if [ "$IS_PR" = "true" ] && [ "$PR_BASE_REF" != "$DEFAULT_BRANCH" ]; then IS_PR=false; fi
           if [ "$IS_PR_TARGET" = "true" ]; then
             # Checkout here is the base branch, so a new-findings comparison would always pass.
             echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
@@ -482,8 +502,12 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
+          if [ "$IS_PR" = "true" ] && [ "$PR_BASE_REF" != "$DEFAULT_BRANCH" ]; then IS_PR=false; fi
           if [ "$IS_PR_TARGET" = "true" ]; then
             # Checkout here is the base branch, so a new-findings comparison would always pass.
             echo "::error::pull_request_target is not supported; call security-pr.yml from a pull_request workflow."
