@@ -142,3 +142,5 @@ Add a `renovate.json` file at the root of each repository extending the organiza
 ```
 
 The preset enforces a 7-day cooldown (`minimumReleaseAge`) on routine updates, zero cooldown on vulnerability alerts, weekly grouped patch and minor updates, 40-character SHA pinning for GitHub Actions, and `automerge: false`.
+
+Where a rule turns automerge on, Renovate merges the PR itself (`platformAutomerge: false`) once every check on the branch passes. GitHub's own auto-merge would never fire: it doesn't use the Mend Renovate bypass on the `human-review` ruleset, so it waits for an approval that never comes.
