@@ -9,7 +9,7 @@
   "prConcurrentLimit": 5,
   "automerge": false,
   "automergeType": "pr",
-  "platformAutomerge": true,
+  "platformAutomerge": false,
   "vulnerabilityAlerts": {
     "enabled": true,
     "minimumReleaseAge": "0 days",
