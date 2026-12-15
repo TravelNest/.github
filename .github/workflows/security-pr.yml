@@ -45,7 +45,8 @@ jobs:
           persist-credentials: false
       - name: Install and run gitleaks
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' }}
+          # Only default-branch PRs: other bases are author-chosen and a base change does not re-run checks.
+          IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -77,7 +78,9 @@ jobs:
           if [ "$IS_PR" = "true" ] && [ "$rc" -le 1 ]; then
             # Commit-by-commit scans skip secrets added while resolving a merge commit.
             diff_rc=0
-            git diff -U0 "$PR_BASE_SHA" HEAD | /tmp/gitleaks stdin --redact --exit-code 1 || diff_rc=$?
+            # Added lines only, so a pull request that deletes a secret passes.
+            git diff -U0 --no-color "$PR_BASE_SHA" HEAD | { grep '^+' || true; } | { grep -v '^+++' || true; } > /tmp/secops-added-lines
+            /tmp/gitleaks stdin --redact --verbose --exit-code 1 < /tmp/secops-added-lines || diff_rc=$?
             if [ "$diff_rc" -gt "$rc" ]; then
               rc=$diff_rc
             fi
@@ -106,11 +109,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch) && '0' || '1' }}
           persist-credentials: false
       - name: Install and run osv-scanner
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -208,11 +211,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch) && '0' || '1' }}
           persist-credentials: false
       - name: Install and run ruff S rules
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -336,11 +339,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch) && '0' || '1' }}
           persist-credentials: false
       - name: Install and run opengrep
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -392,11 +395,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch) && '0' || '1' }}
           persist-credentials: false
       - name: Install and run trivy config
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -472,11 +475,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch) && '0' || '1' }}
           persist-credentials: false
       - name: Install and run zizmor
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
           IS_PR_TARGET: ${{ github.event_name == 'pull_request_target' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
