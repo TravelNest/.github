@@ -88,8 +88,22 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 ### Observe mode vs enforce mode
 
 - **Observe mode (`fail_on_findings: false`)**: Scan jobs run with `continue-on-error: true` so existing findings do not block merges while teams baseline and triage issues in DefectDojo.
-- **Enforce mode (`fail_on_findings: true`)**: Scan jobs fail the workflow whenever findings are detected.
+- **Enforce mode (`fail_on_findings: true`)**: Scan jobs fail the workflow whenever findings are detected. On pull requests, only new findings count (see below).
 - In both modes, scan report artifacts are uploaded even when a scanner exits non-zero (findings present), and `security-upload` uses `!cancelled()` so findings are still uploaded to S3 on eligible default-branch and scheduled runs.
+
+### Pull requests fail only on new findings
+
+On `pull_request` and `pull_request_target` events, each scanner job fails only on findings that the pull request adds. Findings that are already on the base commit (`github.event.pull_request.base.sha`) do not fail the job. They stay visible in DefectDojo through the default-branch and scheduled runs, which still scan the whole repository.
+
+| Scanner job | How a pull request is compared with its base |
+| --- | --- |
+| `gitleaks` | Scans only the pull request's commits (`--log-opts=<base>..<head>`). |
+| `opengrep` | Runs with `--baseline-commit <base>`. |
+| `osv-scanner` | Scans the base commit in a separate worktree. A finding is new if its ecosystem, package name and vulnerability ID are not in the base scan. |
+| `ruff-security`, `zizmor` | Scans the base commit in a separate worktree. A finding is new if its rule ID and file path are not in the base scan. |
+| `trivy-config` | Scans the base commit in a separate worktree. A finding is new if its check ID and target file are not in the base scan. |
+
+The job fails closed: it fails if the base commit is missing from the checkout, if a scanner errors on either commit, or if a report is not valid JSON. The log lists each new finding. On pull requests the `gitleaks` and `opengrep` reports in `/tmp/secops-reports/` hold only the new findings. These reports are never uploaded from pull requests.
 
 ### Report artifacts, S3 keys, and write-only KMS upload
 

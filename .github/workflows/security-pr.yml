@@ -44,14 +44,30 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install and run gitleaks
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # On a pull request, scan only the commits that the pull request adds.
+          log_opts=()
+          if [ "$IS_PR" = "true" ]; then
+            for sha in "$PR_BASE_SHA" "$PR_HEAD_SHA"; do
+              if [[ ! "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${sha}^{commit}"; then
+                echo "::error::The pull request commit '${sha}' is not in the checkout."
+                exit 1
+              fi
+            done
+            log_opts=("--log-opts=${PR_BASE_SHA}..${PR_HEAD_SHA}")
+            echo "Pull request: scanning commits ${PR_BASE_SHA}..${PR_HEAD_SHA} only."
+          fi
           mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           rc=0
-          /tmp/gitleaks git --redact --verbose --exit-code 1 --report-format json --report-path /tmp/secops-reports/gitleaks.json || rc=$?
+          /tmp/gitleaks git "${log_opts[@]}" --redact --verbose --exit-code 1 --report-format json --report-path /tmp/secops-reports/gitleaks.json || rc=$?
           if [ "$rc" -eq 0 ] && [ ! -s /tmp/secops-reports/gitleaks.json ]; then
             printf '[]\n' > /tmp/secops-reports/gitleaks.json
           elif [ ! -s /tmp/secops-reports/gitleaks.json ] || ! jq empty /tmp/secops-reports/gitleaks.json >/dev/null 2>&1; then
@@ -76,10 +92,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
           persist-credentials: false
       - name: Install and run osv-scanner
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR" = "true" ]; then
+            if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
+              echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
+              exit 1
+            fi
+          fi
           mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/osv-scanner "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64"
           echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  /tmp/osv-scanner" | sha256sum -c -
@@ -107,7 +133,35 @@ jobs:
             ' /tmp/secops-reports/osv.json > /tmp/secops-reports/osv.json.tmp
             mv /tmp/secops-reports/osv.json.tmp /tmp/secops-reports/osv.json
           fi
-          exit "$rc"
+          if [ "$IS_PR" != "true" ]; then
+            exit "$rc"
+          fi
+          # Pull request: fail only on findings that the base commit does not have.
+          if [ "$rc" -gt 1 ] || [ ! -s /tmp/secops-reports/osv.json ]; then
+            echo "::error::osv-scanner failed with exit code ${rc} or wrote no valid report."
+            exit 1
+          fi
+          git worktree add --quiet --detach /tmp/secops-base "$PR_BASE_SHA"
+          base_rc=0
+          (cd /tmp/secops-base && /tmp/osv-scanner scan source -r --allow-no-lockfiles --format json --output /tmp/secops-base-osv.json .) || base_rc=$?
+          if [ "$base_rc" -eq 0 ] && [ ! -s /tmp/secops-base-osv.json ]; then
+            printf '{"results":[]}\n' > /tmp/secops-base-osv.json
+          fi
+          if [ "$base_rc" -gt 1 ] || ! jq empty /tmp/secops-base-osv.json; then
+            echo "::error::osv-scanner failed on the base commit with exit code ${base_rc}."
+            exit 1
+          fi
+          osv_keys='.results[]?.packages[]? | .package as $p | .vulnerabilities[]? | [$p.ecosystem, $p.name, .id] | join(" ")'
+          jq -r "$osv_keys" /tmp/secops-reports/osv.json | sort -u > /tmp/secops-head.keys
+          jq -r "$osv_keys" /tmp/secops-base-osv.json | sort -u > /tmp/secops-base.keys
+          comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
+          if [ -s /tmp/secops-new.keys ]; then
+            echo "::error::osv-scanner found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            cat /tmp/secops-new.keys
+            exit 1
+          fi
+          echo "osv-scanner: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
+          exit 0
       - name: Upload osv-scanner report artifact
         if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -127,13 +181,23 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
           persist-credentials: false
       - name: Install and run ruff S rules
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           if [ -z "$(find . -name '*.py' -not -path './.git/*' -print -quit)" ]; then
             echo "No Python files found; skipping ruff."
             exit 0
+          fi
+          if [ "$IS_PR" = "true" ]; then
+            if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
+              echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
+              exit 1
+            fi
           fi
           mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/ruff.tar.gz "https://github.com/astral-sh/ruff/releases/download/0.17.6/ruff-x86_64-unknown-linux-gnu.tar.gz"
@@ -180,7 +244,39 @@ jobs:
             ' /tmp/secops-reports/ruff.sarif.json > /tmp/secops-reports/ruff.sarif.json.tmp
             mv /tmp/secops-reports/ruff.sarif.json.tmp /tmp/secops-reports/ruff.sarif.json
           fi
-          exit "$rc"
+          if [ "$IS_PR" != "true" ]; then
+            exit "$rc"
+          fi
+          # Pull request: fail only on findings that the base commit does not have.
+          if [ "$rc" -gt 1 ] || [ ! -s /tmp/secops-reports/ruff.sarif.json ]; then
+            echo "::error::ruff failed with exit code ${rc} or wrote no valid report."
+            exit 1
+          fi
+          git worktree add --quiet --detach /tmp/secops-base "$PR_BASE_SHA"
+          base_rc=0
+          (cd /tmp/secops-base && /tmp/ruff check --select S --output-format sarif --output-file /tmp/secops-base-ruff.sarif.json .) || base_rc=$?
+          if [ "$base_rc" -gt 1 ] || ! jq empty /tmp/secops-base-ruff.sarif.json; then
+            echo "::error::ruff failed on the base commit with exit code ${base_rc}."
+            exit 1
+          fi
+          sarif_keys() {
+            jq -r --arg dir "$2" '
+              .runs[]?.results[]?
+              | select(((.suppressions // []) | length) == 0)
+              | [(.ruleId // ""), ((.locations[0]?.physicalLocation.artifactLocation.uri // "") | ltrimstr("file://") | ltrimstr($dir))]
+              | join(" ")
+            ' "$1" | sort -u
+          }
+          sarif_keys /tmp/secops-reports/ruff.sarif.json "$(pwd -P)/" > /tmp/secops-head.keys
+          sarif_keys /tmp/secops-base-ruff.sarif.json "$(cd /tmp/secops-base && pwd -P)/" > /tmp/secops-base.keys
+          comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
+          if [ -s /tmp/secops-new.keys ]; then
+            echo "::error::ruff found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            cat /tmp/secops-new.keys
+            exit 1
+          fi
+          echo "ruff: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
+          exit 0
       - name: Upload ruff report artifact
         if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -200,20 +296,33 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
           persist-credentials: false
       - name: Install and run opengrep
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           if [ -z "$(find . \( -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' -print -quit)" ]; then
             echo "No Python or JS/TS files found; skipping opengrep."
             exit 0
           fi
+          baseline_opts=()
+          if [ "$IS_PR" = "true" ]; then
+            if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
+              echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
+              exit 1
+            fi
+            # Pull request: report only findings that the base commit does not have.
+            baseline_opts=(--baseline-commit "$PR_BASE_SHA")
+          fi
           mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/opengrep "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86"
           echo "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974  /tmp/opengrep" | sha256sum -c -
           chmod +x /tmp/opengrep
           rc=0
-          /tmp/opengrep scan --config auto --error --sarif-output=/tmp/secops-reports/opengrep.sarif.json . || rc=$?
+          /tmp/opengrep scan --config auto --error "${baseline_opts[@]}" --sarif-output=/tmp/secops-reports/opengrep.sarif.json . || rc=$?
           if [ ! -s /tmp/secops-reports/opengrep.sarif.json ] || ! jq empty /tmp/secops-reports/opengrep.sarif.json >/dev/null 2>&1; then
             rm -f /tmp/secops-reports/opengrep.sarif.json
           fi
@@ -237,10 +346,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
           persist-credentials: false
       - name: Install and run trivy config
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          if [ "$IS_PR" = "true" ]; then
+            if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
+              echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
+              exit 1
+            fi
+          fi
           mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy.tar.gz" | sha256sum -c -
@@ -250,7 +369,32 @@ jobs:
           if [ ! -s /tmp/secops-reports/trivy-config.json ] || ! jq empty /tmp/secops-reports/trivy-config.json >/dev/null 2>&1; then
             rm -f /tmp/secops-reports/trivy-config.json
           fi
-          exit "$rc"
+          if [ "$IS_PR" != "true" ]; then
+            exit "$rc"
+          fi
+          # Pull request: fail only on findings that the base commit does not have.
+          if [ "$rc" -gt 1 ] || [ ! -s /tmp/secops-reports/trivy-config.json ]; then
+            echo "::error::trivy failed with exit code ${rc} or wrote no valid report."
+            exit 1
+          fi
+          git worktree add --quiet --detach /tmp/secops-base "$PR_BASE_SHA"
+          base_rc=0
+          (cd /tmp/secops-base && /tmp/trivy config --severity HIGH,CRITICAL --exit-code 1 --format json --output /tmp/secops-base-trivy-config.json .) || base_rc=$?
+          if [ "$base_rc" -gt 1 ] || [ ! -s /tmp/secops-base-trivy-config.json ] || ! jq empty /tmp/secops-base-trivy-config.json; then
+            echo "::error::trivy failed on the base commit with exit code ${base_rc} or wrote no valid report."
+            exit 1
+          fi
+          trivy_keys='.Results[]? | .Target as $t | .Misconfigurations[]? | select((.Status // "FAIL") == "FAIL") | [.ID, $t] | join(" ")'
+          jq -r "$trivy_keys" /tmp/secops-reports/trivy-config.json | sort -u > /tmp/secops-head.keys
+          jq -r "$trivy_keys" /tmp/secops-base-trivy-config.json | sort -u > /tmp/secops-base.keys
+          comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
+          if [ -s /tmp/secops-new.keys ]; then
+            echo "::error::trivy found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            cat /tmp/secops-new.keys
+            exit 1
+          fi
+          echo "trivy: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
+          exit 0
       - name: Upload trivy-config report artifact
         if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -269,13 +413,23 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '0' || '1' }}
           persist-credentials: false
       - name: Install and run zizmor
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           if [ ! -d ".github/workflows" ] || [ -z "$(find .github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) -print -quit)" ]; then
             echo "No workflow files found under .github/workflows; skipping zizmor."
             exit 0
+          fi
+          if [ "$IS_PR" = "true" ]; then
+            if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
+              echo "::error::The pull request base commit '${PR_BASE_SHA}' is not in the checkout."
+              exit 1
+            fi
           fi
           mkdir -p /tmp/secops-reports
           curl -fsSL -o /tmp/zizmor.tar.gz "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
@@ -291,7 +445,44 @@ jobs:
           if [ "$sarif_rc" -ne 0 ]; then
             exit "$sarif_rc"
           fi
-          exit "$plain_rc"
+          if [ "$IS_PR" != "true" ]; then
+            exit "$plain_rc"
+          fi
+          # Pull request: fail only on findings that the base commit does not have.
+          # zizmor exits 10-14 for findings and 1-3 for errors.
+          if { [ "$plain_rc" -ne 0 ] && { [ "$plain_rc" -lt 10 ] || [ "$plain_rc" -gt 14 ]; }; } || [ ! -s /tmp/secops-reports/zizmor.sarif.json ]; then
+            echo "::error::zizmor failed with exit code ${plain_rc} or wrote no valid report."
+            exit 1
+          fi
+          git worktree add --quiet --detach /tmp/secops-base "$PR_BASE_SHA"
+          if [ ! -d /tmp/secops-base/.github/workflows ] || [ -z "$(find /tmp/secops-base/.github/workflows -maxdepth 1 \( -name '*.yml' -o -name '*.yaml' \) -print -quit)" ]; then
+            printf '{"runs":[]}\n' > /tmp/secops-base-zizmor.sarif.json
+          else
+            base_rc=0
+            (cd /tmp/secops-base && /tmp/zizmor --format sarif .github/workflows > /tmp/secops-base-zizmor.sarif.json) || base_rc=$?
+            if [ "$base_rc" -ne 0 ] || ! jq -e '.runs | type == "array"' /tmp/secops-base-zizmor.sarif.json >/dev/null; then
+              echo "::error::zizmor failed on the base commit with exit code ${base_rc}."
+              exit 1
+            fi
+          fi
+          sarif_keys() {
+            jq -r --arg dir "$2" '
+              .runs[]?.results[]?
+              | select(((.suppressions // []) | length) == 0)
+              | [(.ruleId // ""), ((.locations[0]?.physicalLocation.artifactLocation.uri // "") | ltrimstr("file://") | ltrimstr($dir))]
+              | join(" ")
+            ' "$1" | sort -u
+          }
+          sarif_keys /tmp/secops-reports/zizmor.sarif.json "$(pwd -P)/" > /tmp/secops-head.keys
+          sarif_keys /tmp/secops-base-zizmor.sarif.json "$(cd /tmp/secops-base && pwd -P)/" > /tmp/secops-base.keys
+          comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
+          if [ -s /tmp/secops-new.keys ]; then
+            echo "::error::zizmor found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
+            cat /tmp/secops-new.keys
+            exit 1
+          fi
+          echo "zizmor: no new findings. $(wc -l < /tmp/secops-head.keys) finding(s) are also on the base commit ${PR_BASE_SHA}, so they do not fail this pull request."
+          exit 0
       - name: Upload zizmor report artifact
         if: ${{ !cancelled() && inputs.upload_artifacts && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
