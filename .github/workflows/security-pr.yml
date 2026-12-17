@@ -388,8 +388,8 @@ jobs:
             baseline_opts=(--baseline-commit "$PR_BASE_SHA")
           fi
           mkdir -p /tmp/secops-reports
-          curl -fsSL -o /tmp/opengrep "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86"
-          echo "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974  /tmp/opengrep" | sha256sum -c -
+          curl -fsSL -o /tmp/opengrep "https://github.com/opengrep/opengrep/releases/download/v2.2.0/opengrep_linux_x86"
+          echo "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74  /tmp/opengrep" | sha256sum -c -
           chmod +x /tmp/opengrep
           rc=0
           /tmp/opengrep scan --config auto --error "${baseline_opts[@]}" --sarif-output=/tmp/secops-reports/opengrep.sarif.json . || rc=$?
