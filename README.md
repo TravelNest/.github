@@ -88,11 +88,11 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 
 ### AWS-managed encryption keys
 
-Outside PCI, encryption at rest with an AWS-managed key is enough. TravelNest decided this for the whole estate on 2026-12-17, because a customer-managed key adds cost and key-policy work without a real gain for these resources. So `trivy-config` skips the checks that only ask for a customer-managed key: CloudWatch Logs, DocumentDB, DynamoDB, EBS, ECR, RDS Performance Insights, Neptune, S3, SQS and SNS.
+Outside PCI, encryption at rest with an AWS-managed key is enough. TravelNest decided this for the whole estate on 2026-12-17, because a customer-managed key adds cost and key-policy work without a real gain for these resources. So `trivy-config` skips the checks that only ask for a customer-managed key (some are `LOW` and listed so a severity change doesn't bring them back): CloudWatch Logs, DocumentDB, DynamoDB, EBS, ECR, RDS Performance Insights, Neptune, S3, SQS and SNS.
 
-These checks still run:
+These checks are not skipped:
 
-- Secrets Manager (`AWS-0098`), because secrets need a key policy that controls who can decrypt them.
+- Secrets Manager (`AWS-0098`), because secrets need a key policy that controls who can decrypt them. It is `LOW`, so this job doesn't report it, but the decision doesn't cover it.
 - CloudTrail (`AWS-0015`), because a customer-managed key separates who can read the audit logs.
 - Redshift (`AWS-0084`), because the same check also reports a cluster with no encryption.
 
