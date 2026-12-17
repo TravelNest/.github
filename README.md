@@ -73,6 +73,7 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 | `run_node` | boolean | `false` | Run `opengrep` when JS/TS files exist (`osv-scanner` scans lockfiles automatically). |
 | `run_terraform` | boolean | `true` | Run `trivy config` (`HIGH`, `CRITICAL`) on Terraform and Dockerfiles. |
 | `fail_on_findings` | boolean | `false` | Observe mode when `false` (`continue-on-error: true`); enforce mode when `true`. |
+| `accept_aws_managed_keys` | boolean | `true` | Skip Trivy checks that only ask for a customer-managed KMS key (see below). PCI callers must set `false`. |
 | `upload_artifacts` | boolean | `false` | Upload 1-day scan report artifacts on eligible default-branch/schedule runs for `security-upload.yml`. |
 
 #### `security-upload.yml`
@@ -84,6 +85,18 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 | `tier` | string | no | `non-pci` | Data classification tier (`non-pci` or `pci`). |
 | `aws_account_id` | string | no | `""` | Optional 12-digit AWS account ID for DefectDojo engagement naming (`<account_id>:<environment>`). |
 | `environment` | string | no | `production` | Target environment name for DefectDojo engagement naming. |
+
+### AWS-managed encryption keys
+
+Outside PCI, encryption at rest with an AWS-managed key is enough. TravelNest decided this for the whole estate on 2026-12-17, because a customer-managed key adds cost and key-policy work without a real gain for these resources. So `trivy-config` skips the checks that only ask for a customer-managed key: CloudWatch Logs, DocumentDB, DynamoDB, EBS, ECR, RDS Performance Insights, Neptune, S3, SQS and SNS.
+
+These checks still run:
+
+- Secrets Manager (`AWS-0098`), because secrets need a key policy that controls who can decrypt them.
+- CloudTrail (`AWS-0015`), because a customer-managed key separates who can read the audit logs.
+- Redshift (`AWS-0084`), because the same check also reports a cluster with no encryption.
+
+Checks for missing encryption also still run. PCI repositories must call `security-pr.yml` with `accept_aws_managed_keys: false`.
 
 ### Observe mode vs enforce mode
 

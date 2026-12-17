@@ -23,6 +23,11 @@ on:
         type: boolean
         required: false
         default: false
+      accept_aws_managed_keys:
+        description: "Skip Trivy checks that only ask for a customer-managed KMS key instead of an AWS-managed one. PCI callers must set false."
+        type: boolean
+        required: false
+        default: true
       upload_artifacts:
         description: "Upload 1-day machine-readable scan report artifacts on eligible default-branch runs for downstream security-upload.yml."
         type: boolean
@@ -420,6 +425,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ACCEPT_AWS_MANAGED_KEYS: ${{ inputs.accept_aws_managed_keys }}
         run: |
           set -euo pipefail
           # Expressions compare case-insensitively; a branch named like the default must not get the comparison.
@@ -439,8 +445,27 @@ jobs:
           curl -fsSL -o /tmp/trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy.tar.gz" | sha256sum -c -
           tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          ignore_args=()
+          if [ "$ACCEPT_AWS_MANAGED_KEYS" = "true" ]; then
+            # Estate decision (2026-12-17): AWS-managed encryption at rest is enough outside PCI.
+            # Kept: Secrets Manager (AWS-0098), CloudTrail (AWS-0015, audit logs), Redshift (AWS-0084 also flags no encryption).
+            cat > /tmp/secops-trivyignore.yaml <<'IGNORE'
+          misconfigurations:
+            - {id: AWS-0017, statement: "CloudWatch Logs: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0022, statement: "DocumentDB: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0025, statement: "DynamoDB: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0027, statement: "EBS: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0033, statement: "ECR: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0078, statement: "RDS Performance Insights: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0128, statement: "Neptune: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0132, statement: "S3: AWS-managed encryption is enough outside PCI"}
+            - {id: AWS-0135, statement: "SQS: AWS-managed key is enough outside PCI"}
+            - {id: AWS-0136, statement: "SNS: AWS-managed key is enough outside PCI"}
+          IGNORE
+            ignore_args=(--ignorefile /tmp/secops-trivyignore.yaml)
+          fi
           rc=0
-          /tmp/trivy config --severity HIGH,CRITICAL --exit-code 1 --format json --output /tmp/secops-reports/trivy-config.json . || rc=$?
+          /tmp/trivy config "${ignore_args[@]}" --severity HIGH,CRITICAL --exit-code 1 --format json --output /tmp/secops-reports/trivy-config.json . || rc=$?
           if [ ! -s /tmp/secops-reports/trivy-config.json ] || ! jq empty /tmp/secops-reports/trivy-config.json >/dev/null 2>&1; then
             rm -f /tmp/secops-reports/trivy-config.json
           fi
@@ -454,7 +479,7 @@ jobs:
           fi
           git worktree add --quiet --detach /tmp/secops-base "$PR_BASE_SHA"
           base_rc=0
-          (cd /tmp/secops-base && /tmp/trivy config --severity HIGH,CRITICAL --exit-code 1 --format json --output /tmp/secops-base-trivy-config.json .) || base_rc=$?
+          (cd /tmp/secops-base && /tmp/trivy config "${ignore_args[@]}" --severity HIGH,CRITICAL --exit-code 1 --format json --output /tmp/secops-base-trivy-config.json .) || base_rc=$?
           if [ "$base_rc" -gt 1 ] || [ ! -s /tmp/secops-base-trivy-config.json ] || ! jq empty /tmp/secops-base-trivy-config.json; then
             echo "::error::trivy failed on the base commit with exit code ${base_rc} or wrote no valid report."
             exit 1
