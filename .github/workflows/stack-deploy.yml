@@ -344,11 +344,13 @@ jobs:
       - name: Check the functions updated
         if: inputs.kind == 'lambda'
         run: |
+          # By ARN, with its region: a Lambda@Edge function lives in us-east-1.
           functions=$(terraform show -json | jq -r '[.values.root_module | .. | objects
-            | select(.type? == "aws_lambda_function" and .mode? == "managed") | .values.function_name] | unique | .[]')
+            | select(.type? == "aws_lambda_function" and .mode? == "managed") | .values.arn] | unique | .[]')
           for f in $functions; do
-            aws lambda wait function-updated-v2 --function-name "$f"
-            status=$(aws lambda get-function --function-name "$f" --query Configuration.LastUpdateStatus --output text)
+            region=$(cut -d: -f4 <<< "$f")
+            aws lambda wait function-updated-v2 --region "$region" --function-name "$f"
+            status=$(aws lambda get-function --region "$region" --function-name "$f" --query Configuration.LastUpdateStatus --output text)
             echo "$f: $status"
             [ "$status" = Successful ] || exit 1
           done
