@@ -51,7 +51,7 @@ jobs:
       doomed: ${{ steps.find.outputs.doomed }}
     # One sweep at a time per repository.
     concurrency:
-      group: stack-sweep-${{ github.repository }}
+      group: stack-sweep-${{ github.repository }}-${{ inputs.working_directory }}
       cancel-in-progress: false
     env:
       AWS_REGION: eu-west-1
@@ -146,7 +146,7 @@ jobs:
       matrix:
         workspace: ${{ fromJSON(needs.sweep.outputs.doomed) }}
     concurrency:
-      group: stack-${{ github.repository }}-${{ matrix.workspace }}
+      group: stack-${{ github.repository }}-${{ inputs.working_directory }}-${{ matrix.workspace }}
       cancel-in-progress: false
     env:
       AWS_REGION: eu-west-1

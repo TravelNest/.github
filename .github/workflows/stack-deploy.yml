@@ -121,9 +121,10 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    # Queued, never cancelled: a cancelled apply leaves the state lock held. stack-destroy.yml uses the same group.
+    # Queued, never cancelled: a cancelled apply leaves the state lock held. stack-destroy.yml uses the same group. The
+    # root is in the group, so a repo's roots deploy in parallel: a group keeps only one pending run.
     concurrency:
-      group: stack-${{ github.repository }}-${{ needs.stack.outputs.workspace }}
+      group: stack-${{ github.repository }}-${{ inputs.working_directory }}-${{ needs.stack.outputs.workspace }}
       cancel-in-progress: false
     env:
       AWS_REGION: eu-west-1
