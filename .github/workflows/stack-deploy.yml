@@ -8,7 +8,8 @@ name: Deploy a stack
 # iam/modules/service-with-previews. Pull request stack modules: TravelNest/terraform modules/preview.
 #
 # The root must use the S3 backend with workspace_key_prefix, and output ecs_cluster, ecs_service and task_family
-# (ECS). An ECS root takes var.image_tag: the commit SHA, or pr-<hash>-<sha> for a stack.
+# (ECS, with ecs_service "" for a scheduled task). An ECS root takes var.image_tag: the commit SHA, or pr-<hash>-<sha>
+# for a stack.
 
 on:
   workflow_call:
@@ -32,7 +33,7 @@ on:
         type: string
         default: ""
       kind:
-        description: ecs builds and pushes an image and rolls the ECS service. lambda downloads artifact_name first.
+        description: ecs builds and pushes an image and rolls the ECS service, if the root has one. lambda downloads artifact_name first.
         required: false
         type: string
         default: ecs
@@ -270,9 +271,15 @@ jobs:
           fields='{environment: (.environment // [] | sort_by(.name)), secrets: (.secrets // [] | sort_by(.name)),
             command, entryPoint, portMappings: [.portMappings[]? | {containerPort, protocol}], cpu: (.cpu // 0), memory, name}'
           # From the plan, not the state: a first deploy's state, copied from legacy_state, may lack these outputs.
-          out() { jq -er --arg o "$1" '.planned_values.outputs[$o].value' tfplan.json; }
-          running=$(aws ecs describe-services --cluster "$(out ecs_cluster)" \
-            --services "$(out ecs_service)" --query 'services[0].taskDefinition' --output text)
+          out() { jq -r --arg o "$1" '.planned_values.outputs[$o].value // empty' tfplan.json; }
+          service=$(out ecs_service)
+          if [ -z "$service" ]; then
+            # A scheduled task has no service: its scheduler runs the family's latest revision.
+            running=$(out task_family)
+          else
+            running=$(aws ecs describe-services --cluster "$(out ecs_cluster)" \
+              --services "$service" --query 'services[0].taskDefinition' --output text)
+          fi
           aws ecs describe-task-definition --task-definition "$running" --query taskDefinition > running.json
           jq -S "[.containerDefinitions[] | $fields], {taskRoleArn, executionRoleArn, cpu, memory}" running.json > running.txt
           planned=$(jq -c --arg family "$(out task_family)" '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create"))
@@ -298,12 +305,20 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.image }}
         run: |
-          cluster=$(terraform output -raw ecs_cluster)
           service=$(terraform output -raw ecs_service)
           family=$(terraform output -raw task_family)
           revision=$(terraform show -json | jq -r --arg f "$family" '[.values.root_module | .. | objects
             | select(.type? == "aws_ecs_task_definition" and .values.family? == $f) | .values.arn] | first // empty')
           [ -n "$revision" ] || { echo "::error::No task definition of family $family in state"; exit 1; }
+          if [ -z "$service" ]; then
+            # A scheduled task has no service: its scheduler runs the family's latest revision, so check that is ours.
+            read -r latest images < <(aws ecs describe-task-definition --task-definition "$family" \
+              --query '[taskDefinition.taskDefinitionArn, join(` `, taskDefinition.containerDefinitions[].image)]' --output text)
+            echo "latest=$latest images=$images"
+            [ "$latest" = "$revision" ] && grep -qF "$IMAGE" <<< "$images"
+            exit
+          fi
+          cluster=$(terraform output -raw ecs_cluster)
           echo "Deploying $revision"
           aws ecs update-service --cluster "$cluster" --service "$service" --task-definition "$revision" \
             --query 'service.taskDefinition' --output text
