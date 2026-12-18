@@ -271,18 +271,20 @@ jobs:
           fields='{environment: (.environment // [] | sort_by(.name)), secrets: (.secrets // [] | sort_by(.name)),
             command, entryPoint, portMappings: [.portMappings[]? | {containerPort, protocol}], cpu: (.cpu // 0), memory, name}'
           # From the plan, not the state: a first deploy's state, copied from legacy_state, may lack these outputs.
-          out() { jq -r --arg o "$1" '.planned_values.outputs[$o].value // empty' tfplan.json; }
+          out() { jq -r --arg o "$1" '.planned_values.outputs[$o] | if has("value") then .value // "" else error("\($o) is missing or unknown in the plan") end' tfplan.json; }
           service=$(out ecs_service)
+          family=$(out task_family)
+          [ -n "$family" ] || { echo "::error::The root's task_family output is empty"; exit 1; }
           if [ -z "$service" ]; then
             # A scheduled task has no service: its scheduler runs the family's latest revision.
-            running=$(out task_family)
+            running=$family
           else
             running=$(aws ecs describe-services --cluster "$(out ecs_cluster)" \
               --services "$service" --query 'services[0].taskDefinition' --output text)
           fi
           aws ecs describe-task-definition --task-definition "$running" --query taskDefinition > running.json
           jq -S "[.containerDefinitions[] | $fields], {taskRoleArn, executionRoleArn, cpu, memory}" running.json > running.txt
-          planned=$(jq -c --arg family "$(out task_family)" '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create"))
+          planned=$(jq -c --arg family "$family" '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create"))
             and .change.after.family == $family)][0].change.after // empty' tfplan.json)
           if [ -z "$planned" ]; then
             echo "Terraform keeps the running task definition"
