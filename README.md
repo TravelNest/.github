@@ -210,7 +210,7 @@ jobs:
     with: { service: <service>, working_directory: infra }
 ```
 
-A repo with several roots calls each workflow once per root, for example in a matrix: the concurrency groups hold the root, so roots deploy in parallel and a destroy still waits for its own root's apply.
+A repo with several roots calls each workflow once per root, for example in a matrix: the concurrency groups hold the root, so roots deploy in parallel and a destroy still waits for its own root's apply. Pin `stack-deploy.yml`, `stack-destroy.yml` and `stack-sweep.yml` to the same SHA, so their groups match.
 
 For plans on pull requests, call `terraform-plan.yml` once per workspace with `permissions: { id-token: write, contents: read, pull-requests: write }`. Its role can read development's and production's state, so leave it out if that state holds secrets.
 

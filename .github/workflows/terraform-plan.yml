@@ -97,6 +97,10 @@ jobs:
           else
             legacy=$(awk -v ws="$WORKSPACE" '$1 == "legacy_state" && $3 == ws { print $2 }' legacy-state.conf 2> /dev/null || true)
             [ -n "$legacy" ] || { echo "::error::$WORKSPACE has no state and no legacy_state line"; exit 1; }
+            if grep -qE '^(move|forget|import) ' legacy-state.conf; then
+              echo "::error::legacy-state.conf has move, forget or import lines; plan after the state migration"
+              exit 1
+            fi
             aws s3 cp --quiet "$legacy" "$state"
           fi
           rm -rf .terraform/environment

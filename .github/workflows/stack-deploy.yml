@@ -230,6 +230,11 @@ jobs:
             echo "::error::$WORKSPACE has no state and no legacy_state line. Run the state migration script, or add the line."
             exit 1
           fi
+          # Only the migration script applies move, forget and import lines; a bare copy would leave them undone.
+          if grep -qE '^(move|forget|import) ' legacy-state.conf; then
+            echo "::error::legacy-state.conf has move, forget or import lines. Run TravelNest/terraform's scripts/migrate-terraform-state.sh for $WORKSPACE first."
+            exit 1
+          fi
           aws s3 cp --quiet "$legacy" "$RUNNER_TEMP/legacy.tfstate"
           terraform state push "$RUNNER_TEMP/legacy.tfstate"
           rm "$RUNNER_TEMP/legacy.tfstate"
@@ -320,7 +325,7 @@ jobs:
         if: inputs.kind == 'lambda'
         run: |
           functions=$(terraform show -json | jq -r '[.values.root_module | .. | objects
-            | select(.type? == "aws_lambda_function") | .values.function_name] | unique | .[]')
+            | select(.type? == "aws_lambda_function" and .mode? == "managed") | .values.function_name] | unique | .[]')
           for f in $functions; do
             aws lambda wait function-updated-v2 --function-name "$f"
             status=$(aws lambda get-function --function-name "$f" --query Configuration.LastUpdateStatus --output text)
