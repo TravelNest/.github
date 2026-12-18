@@ -269,11 +269,14 @@ jobs:
         run: |
           fields='{environment: (.environment // [] | sort_by(.name)), secrets: (.secrets // [] | sort_by(.name)),
             command, entryPoint, portMappings: [.portMappings[]? | {containerPort, protocol}], cpu: (.cpu // 0), memory, name}'
-          running=$(aws ecs describe-services --cluster "$(terraform output -raw ecs_cluster)" \
-            --services "$(terraform output -raw ecs_service)" --query 'services[0].taskDefinition' --output text)
+          # From the plan, not the state: a first deploy's state, copied from legacy_state, may lack these outputs.
+          out() { jq -er --arg o "$1" '.planned_values.outputs[$o].value' tfplan.json; }
+          running=$(aws ecs describe-services --cluster "$(out ecs_cluster)" \
+            --services "$(out ecs_service)" --query 'services[0].taskDefinition' --output text)
           aws ecs describe-task-definition --task-definition "$running" --query taskDefinition > running.json
           jq -S "[.containerDefinitions[] | $fields], {taskRoleArn, executionRoleArn, cpu, memory}" running.json > running.txt
-          planned=$(jq -c '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create")))][0].change.after // empty' tfplan.json)
+          planned=$(jq -c --arg family "$(out task_family)" '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create"))
+            and .change.after.family == $family)][0].change.after // empty' tfplan.json)
           if [ -z "$planned" ]; then
             echo "Terraform keeps the running task definition"
             exit 0
