@@ -1,0 +1,120 @@
+name: Plan a workspace
+
+# A read-only plan of development or production, for pull requests. It plans against a local copy of the workspace's
+# state (or of the legacy-state.conf state before the first CI deploy), so it writes no state and takes no lock.
+# It runs in the `plan` environment, whose role (TravelNest/zero-trust service-with-previews, env plan) reads the state.
+# The pull request comment lists only the resources that change; the full plan is in the run log.
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: The Terraform root, such as infra
+        required: true
+        type: string
+      workspace:
+        description: development or production
+        required: true
+        type: string
+      terraform_version:
+        required: false
+        type: string
+        default: 1.14.3
+    secrets:
+      git_credentials:
+        description: For private module sources (setup-git-credentials format)
+        required: false
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan ${{ inputs.workspace }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: plan
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    env:
+      AWS_REGION: eu-west-1
+      WORKSPACE: ${{ inputs.workspace }}
+      # A plan builds no image; this commit's SHA satisfies an ECS root's variable.
+      TF_VAR_image_tag: ${{ github.event.pull_request.head.sha || github.sha }}
+      HAS_GIT_CREDENTIALS: ${{ secrets.git_credentials != '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure git credentials
+        if: env.HAS_GIT_CREDENTIALS == 'true'
+        uses: de-vri-es/setup-git-credentials@5dd446b3857806f44ea73acf83c193190a385d63 # v2.2.0
+        with:
+          credentials: ${{ secrets.git_credentials }}
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Plan
+        id: plan
+        run: |
+          [[ "$WORKSPACE" =~ ^(development|production)$ ]] || { echo "::error::workspace is development or production"; exit 1; }
+          # The backend's bucket and prefix, from the root's own backend block.
+          terraform init -input=false > /dev/null
+          state=$(mktemp)
+          if [ "$(terraform workspace list | sed 's/^[* ] *//' | grep -cx "$WORKSPACE")" = 1 ]; then
+            terraform workspace select "$WORKSPACE" > /dev/null
+            terraform state pull > "$state"
+          else
+            legacy=$(awk -v ws="$WORKSPACE" '$1 == "legacy_state" && $3 == ws { print $2 }' legacy-state.conf 2> /dev/null || true)
+            [ -n "$legacy" ] || { echo "::error::$WORKSPACE has no state and no legacy_state line"; exit 1; }
+            aws s3 cp --quiet "$legacy" "$state"
+          fi
+          rm -rf .terraform/environment
+          printf 'terraform {\n  backend "local" {}\n}\n' > backend_override.tf
+          terraform init -input=false -reconfigure > /dev/null
+          terraform workspace new "$WORKSPACE" > /dev/null
+          terraform state push "$state"
+          rm "$state"
+          terraform plan -input=false -lock=false -no-color -out=tfplan
+          changes=$(terraform show -json tfplan | jq -c '[.resource_changes[] | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+            | "\(.change.actions | join("/")) \(.address)"]')
+          echo "changes=$changes" >> "$GITHUB_OUTPUT"
+
+  comment:
+    needs: plan
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment the changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGES: ${{ needs.plan.outputs.changes }}
+          WORKSPACE: ${{ inputs.workspace }}
+          ROOT: ${{ inputs.working_directory }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          list=$(jq -r 'if length == 0 then "No changes." else map("- `\(.)`") | join("\n") end' <<< "$CHANGES")
+          marker="<!-- terraform-plan $ROOT $WORKSPACE -->"
+          body=$(printf '%s\n#### Terraform plan: `%s` in `%s`\n\n%s\n\nFull plan: [run log](%s)\n' "$marker" "$ROOT" "$WORKSPACE" "$list" "$RUN_URL")
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+          if [ -n "$id" ]; then gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" > /dev/null
+          else gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" > /dev/null; fi
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"

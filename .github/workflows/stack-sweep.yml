@@ -1,0 +1,153 @@
+name: Sweep pull request stacks
+
+# Run it nightly. It destroys the stack of every pull request that is no longer open (GitHub skips the close event for
+# a pull request with a merge conflict) and every stack idle for idle_destroy_days. For ECS, it also scales a stack
+# idle for a day to 0; the next push brings it back.
+# It fails closed: if it can't list every open pull request, it destroys nothing. It touches only workspaces named
+# pr-<8 hex digits>, never default, development or production, and deletes a workspace only after a good destroy.
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Service name. An ECS stack's service is <service>-pr-<hash> in travelnest_development.
+        required: true
+        type: string
+      working_directory:
+        description: The Terraform root, such as infra
+        required: true
+        type: string
+      kind:
+        description: ecs or lambda
+        required: false
+        type: string
+        default: ecs
+      idle_destroy_days:
+        description: "ECS: destroy an open pull request's stack after this many days without a deploy"
+        required: false
+        type: number
+        default: 7
+      terraform_version:
+        required: false
+        type: string
+        default: 1.14.3
+    secrets:
+      git_credentials:
+        description: For private module sources (setup-git-credentials format)
+        required: false
+
+permissions: {}
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: branch
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: read
+    # One sweep at a time per repository.
+    concurrency:
+      group: stack-sweep-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: eu-west-1
+      CLUSTER: travelnest_development
+      SERVICE: ${{ inputs.service }}
+      KIND: ${{ inputs.kind }}
+      IDLE_DESTROY_DAYS: ${{ inputs.idle_destroy_days }}
+      HAS_GIT_CREDENTIALS: ${{ secrets.git_credentials != '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure git credentials
+        if: env.HAS_GIT_CREDENTIALS == 'true'
+        uses: de-vri-es/setup-git-credentials@5dd446b3857806f44ea73acf83c193190a385d63 # v2.2.0
+        with:
+          credentials: ${{ secrets.git_credentials }}
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Find stacks to destroy, and scale idle ones to 0
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          open=()
+          for page in $(seq 1 51); do
+            [ "$page" -le 50 ] || { echo "::error::More than 5,000 open pull requests"; exit 1; }
+            # A failed call stops the job (set -e), so a missing page never reads as a closed pull request.
+            numbers=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100&page=$page" --jq '.[].number')
+            [ -n "$numbers" ] || break
+            for n in $numbers; do open+=("pr-$(echo -n "$n" | md5sum | head -c 8)"); done
+          done
+          echo "${#open[@]} open pull requests"
+
+          terraform init -input=false > /dev/null
+          workspaces=$(terraform workspace list | sed 's/^[* ] *//' | grep -E '^pr-[0-9a-f]{8}$' || true)
+
+          now=$(date +%s)
+          doomed=()
+          for ws in $workspaces; do
+            if ! printf '%s\n' "${open[@]}" | grep -qx "$ws"; then
+              echo "$ws: pull request not open, destroying"
+              doomed+=("$ws")
+              continue
+            fi
+            [ "$KIND" = ecs ] || continue
+            read -r desired deployed_at <<< "$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE-$ws" \
+              --query "services[?status=='ACTIVE'] | [0].[desiredCount, deployments[?status=='PRIMARY'] | [0].createdAt]" \
+              --output text)"
+            [ "$desired" != "None" ] || continue
+            idle=$(( now - $(date -d "$deployed_at" +%s) ))
+            if [ "$idle" -ge $((IDLE_DESTROY_DAYS * 86400)) ]; then
+              echo "$ws: idle since $deployed_at, destroying"
+              doomed+=("$ws")
+            elif [ "$idle" -ge 86400 ] && [ "$desired" -gt 0 ]; then
+              echo "$ws: idle since $deployed_at, scaling to 0"
+              aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE-$ws" --desired-count 0 \
+                --query service.serviceName --output text
+            fi
+          done
+          echo "doomed=${doomed[*]}" >> "$GITHUB_OUTPUT"
+
+      # One at a time. A stack that fails keeps its workspace and state, and the job fails after trying the rest.
+      - name: Destroy them
+        if: steps.find.outputs.doomed != ''
+        env:
+          DOOMED: ${{ steps.find.outputs.doomed }}
+          SHA: ${{ github.sha }}
+        run: |
+          failed=()
+          for ws in $DOOMED; do
+            [[ "$ws" =~ ^pr-[0-9a-f]{8}$ ]] || { failed+=("$ws"); continue; }
+            echo "::group::$ws"
+            if terraform workspace select "$ws" && [ "$(terraform workspace show)" = "$ws" ] \
+              && TF_VAR_image_tag="$ws-$SHA" terraform destroy -input=false -auto-approve \
+              && terraform workspace select default && terraform workspace delete "$ws"; then
+              echo "$ws destroyed"
+            else
+              failed+=("$ws")
+              terraform workspace select default || true
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::Not destroyed: ${failed[*]}"
+            exit 1
+          fi
