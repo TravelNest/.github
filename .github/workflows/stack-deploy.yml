@@ -8,7 +8,8 @@ name: Deploy a stack
 # iam/modules/service-with-previews. Pull request stack modules: TravelNest/terraform modules/preview.
 #
 # The root must use the S3 backend with workspace_key_prefix, and output ecs_cluster, ecs_service and task_family
-# (ECS). An ECS root takes var.image_tag: the commit SHA, or pr-<hash>-<sha> for a stack.
+# (ECS, with ecs_service "" for a scheduled task). An ECS root takes var.image_tag: the commit SHA, or pr-<hash>-<sha>
+# for a stack.
 
 on:
   workflow_call:
@@ -269,8 +270,14 @@ jobs:
         run: |
           fields='{environment: (.environment // [] | sort_by(.name)), secrets: (.secrets // [] | sort_by(.name)),
             command, entryPoint, portMappings: [.portMappings[]? | {containerPort, protocol}], cpu: (.cpu // 0), memory, name}'
-          running=$(aws ecs describe-services --cluster "$(terraform output -raw ecs_cluster)" \
-            --services "$(terraform output -raw ecs_service)" --query 'services[0].taskDefinition' --output text)
+          service=$(terraform output -raw ecs_service)
+          if [ -z "$service" ]; then
+            # A scheduled task has no service: its scheduler runs the family's latest revision.
+            running=$(terraform output -raw task_family)
+          else
+            running=$(aws ecs describe-services --cluster "$(terraform output -raw ecs_cluster)" \
+              --services "$service" --query 'services[0].taskDefinition' --output text)
+          fi
           aws ecs describe-task-definition --task-definition "$running" --query taskDefinition > running.json
           jq -S "[.containerDefinitions[] | $fields], {taskRoleArn, executionRoleArn, cpu, memory}" running.json > running.txt
           planned=$(jq -c '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create")))][0].change.after // empty' tfplan.json)
@@ -295,8 +302,12 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.image }}
         run: |
-          cluster=$(terraform output -raw ecs_cluster)
           service=$(terraform output -raw ecs_service)
+          if [ -z "$service" ]; then
+            echo "No service: the scheduler runs the new task definition next time"
+            exit 0
+          fi
+          cluster=$(terraform output -raw ecs_cluster)
           family=$(terraform output -raw task_family)
           revision=$(terraform show -json | jq -r --arg f "$family" '[.values.root_module | .. | objects
             | select(.type? == "aws_ecs_task_definition" and .values.family? == $f) | .values.arn] | first // empty')
