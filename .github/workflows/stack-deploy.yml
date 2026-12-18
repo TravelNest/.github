@@ -1,0 +1,328 @@
+name: Deploy a stack
+
+# Applies a service's Terraform root in one workspace and rolls out the new image or code.
+# - workspace development or production: runs in that GitHub environment, refuses a plan that destroys anything but
+#   the allowed types, and copies the old state in on the first run (legacy-state.conf).
+# - pr_number: a pull request's pr-<hash> stack, in the `branch` environment, whose role changes only pr- names.
+# The role comes from the environment's AWS_DEPLOY_ROLE_ARN variable. Roles: TravelNest/zero-trust
+# iam/modules/service-with-previews. Pull request stack modules: TravelNest/terraform modules/preview.
+#
+# The root must use the S3 backend with workspace_key_prefix, and output ecs_cluster, ecs_service and task_family
+# (ECS). An ECS root takes var.image_tag: the commit SHA, or pr-<hash>-<sha> for a stack.
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Service name. Names the images (service/<service>-<workspace>, service/<service>-preview).
+        required: true
+        type: string
+      working_directory:
+        description: The Terraform root, such as infra
+        required: true
+        type: string
+      workspace:
+        description: development or production. Leave out for a pull request stack.
+        required: false
+        type: string
+        default: ""
+      pr_number:
+        description: The pull request whose pr-<hash> stack to deploy
+        required: false
+        type: string
+        default: ""
+      kind:
+        description: ecs builds and pushes an image and rolls the ECS service. lambda downloads artifact_name first.
+        required: false
+        type: string
+        default: ecs
+      build_context:
+        description: "ECS: the docker build context"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "ECS: the Dockerfile, relative to build_context"
+        required: false
+        type: string
+        default: Dockerfile
+      image_repository:
+        description: "ECS: the image repository of development and production, with {workspace}"
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: "Lambda: a workflow artifact to download before the plan, such as the built function code"
+        required: false
+        type: string
+        default: ""
+      artifact_path:
+        description: "Lambda: where to put artifact_name"
+        required: false
+        type: string
+        default: ""
+      allow_replace:
+        description: Resource types a development or production plan may delete or replace, space-separated
+        required: false
+        type: string
+        default: aws_ecs_task_definition
+      check_running_task_definition:
+        description: "ECS: fail if Terraform's container settings differ from the running revision's (for a first move into CI)"
+        required: false
+        type: boolean
+        default: false
+      terraform_version:
+        required: false
+        type: string
+        default: 1.17.3
+    secrets:
+      git_credentials:
+        description: For private module sources, such as git@github.com:TravelNest/terraform (setup-git-credentials format)
+        required: false
+      build_secrets:
+        description: "ECS: docker build secrets, one id=value per line"
+        required: false
+    outputs:
+      workspace:
+        value: ${{ jobs.stack.outputs.workspace }}
+
+permissions: {}
+
+jobs:
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      workspace: ${{ steps.name.outputs.workspace }}
+    steps:
+      - name: Name the workspace
+        id: name
+        env:
+          WORKSPACE: ${{ inputs.workspace }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          case "$KIND" in ecs | lambda) ;; *) echo "::error::kind is ecs or lambda"; exit 1 ;; esac
+          if [ -n "$WORKSPACE" ] && [ -z "$PR_NUMBER" ]; then
+            [[ "$WORKSPACE" =~ ^(development|production)$ ]] || { echo "::error::workspace is development or production"; exit 1; }
+            echo "workspace=$WORKSPACE" >> "$GITHUB_OUTPUT"
+          elif [ -z "$WORKSPACE" ] && [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "workspace=pr-$(echo -n "$PR_NUMBER" | md5sum | head -c 8)" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Give workspace or pr_number, not both."
+            exit 1
+          fi
+
+  deploy:
+    needs: stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: ${{ inputs.workspace || 'branch' }}
+    permissions:
+      id-token: write
+      contents: read
+    # Queued, never cancelled: a cancelled apply leaves the state lock held. stack-destroy.yml uses the same group.
+    concurrency:
+      group: stack-${{ github.repository }}-${{ needs.stack.outputs.workspace }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: eu-west-1
+      WORKSPACE: ${{ needs.stack.outputs.workspace }}
+      PREVIEW: ${{ inputs.workspace == '' }}
+      SERVICE: ${{ inputs.service }}
+      KIND: ${{ inputs.kind }}
+      HAS_GIT_CREDENTIALS: ${{ secrets.git_credentials != '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure git credentials
+        if: env.HAS_GIT_CREDENTIALS == 'true'
+        uses: de-vri-es/setup-git-credentials@5dd446b3857806f44ea73acf83c193190a385d63 # v2.2.0
+        with:
+          credentials: ${{ secrets.git_credentials }}
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      # A pull request's image is tagged pr-<hash>-<sha> in its own repository, so no branch can push a tag a
+      # development or production deploy will use.
+      - name: Choose the image
+        if: inputs.kind == 'ecs'
+        id: image
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+        run: |
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+          if [ "$PREVIEW" = true ]; then
+            tag=$WORKSPACE-$GITHUB_SHA
+            repository=service/$SERVICE-preview
+          else
+            tag=$GITHUB_SHA
+            repository=${IMAGE_REPOSITORY:-"service/$SERVICE-$WORKSPACE"}
+            repository=${repository//'{workspace}'/$WORKSPACE}
+          fi
+          echo "image=$registry/$repository:$tag" >> "$GITHUB_OUTPUT"
+          echo "TF_VAR_image_tag=$tag" >> "$GITHUB_ENV"
+
+      - if: inputs.kind == 'ecs'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      # Tags are per commit, so a re-run reuses the image it already pushed.
+      - name: Build and push the image
+        if: inputs.kind == 'ecs'
+        working-directory: ${{ inputs.build_context }}
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_SECRETS: ${{ secrets.build_secrets }}
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "$IMAGE is already in ECR"
+            exit 0
+          fi
+          secrets=()
+          dir=$(mktemp -d)
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            id=${line%%=*}
+            [[ "$id" =~ ^[A-Za-z0-9_]+$ ]] || { echo "::error::build_secrets lines are id=value"; exit 1; }
+            printf '%s' "${line#*=}" > "$dir/$id"
+            secrets+=(--secret "id=$id,src=$dir/$id")
+          done <<< "$BUILD_SECRETS"
+          docker build "${secrets[@]}" -f "$DOCKERFILE" -t "$IMAGE" .
+          rm -rf "$dir"
+          docker push "$IMAGE"
+
+      - if: inputs.artifact_name != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.artifact_path }}
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        run: |
+          terraform init -input=false
+          terraform workspace select "$WORKSPACE" || terraform workspace new "$WORKSPACE"
+          [ "$(terraform workspace show)" = "$WORKSPACE" ]
+
+      # A root that moved into CI keeps its old state's location in legacy-state.conf ("legacy_state <s3 url> <workspace>").
+      # The first run copies it in; the old object stays where it was. A development or production workspace with no
+      # state and no legacy line is refused, so a deploy never builds a second copy of a live service.
+      - name: Bring over the old state
+        if: inputs.workspace != ''
+        run: |
+          [ -z "$(terraform state list)" ] || exit 0
+          legacy=$(awk -v ws="$WORKSPACE" '$1 == "legacy_state" && $3 == ws { print $2 }' legacy-state.conf 2> /dev/null || true)
+          if [ -z "$legacy" ]; then
+            echo "::error::$WORKSPACE has no state and no legacy_state line. Run the state migration script, or add the line."
+            exit 1
+          fi
+          aws s3 cp --quiet "$legacy" "$RUNNER_TEMP/legacy.tfstate"
+          terraform state push "$RUNNER_TEMP/legacy.tfstate"
+          rm "$RUNNER_TEMP/legacy.tfstate"
+
+      - name: Terraform plan
+        run: |
+          terraform plan -input=false -out=tfplan
+          terraform show -no-color tfplan > tfplan.txt
+          cat tfplan.txt
+          terraform show -json tfplan > tfplan.json
+          {
+            echo "### Terraform plan: $WORKSPACE"
+            echo '```'
+            grep -E '^\s+# |^Plan:|^No changes' tfplan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refuse to destroy anything
+        if: inputs.workspace != ''
+        env:
+          ALLOW_REPLACE: ${{ inputs.allow_replace }}
+        run: |
+          doomed=$(jq -r --arg allow "$ALLOW_REPLACE" '($allow | split(" ")) as $ok | .resource_changes[]
+            | select(.change.actions | index("delete")) | select(.type as $t | $ok | index($t) | not) | .address' tfplan.json)
+          if [ -n "$doomed" ]; then
+            echo "::error::The plan destroys or replaces: $doomed"
+            exit 1
+          fi
+
+      - name: Check the new task definition matches the running one
+        if: inputs.kind == 'ecs' && inputs.workspace != '' && inputs.check_running_task_definition
+        run: |
+          fields='{environment: (.environment // [] | sort_by(.name)), secrets: (.secrets // [] | sort_by(.name)),
+            command, entryPoint, portMappings: [.portMappings[]? | {containerPort, protocol}], cpu: (.cpu // 0), memory, name}'
+          running=$(aws ecs describe-services --cluster "$(terraform output -raw ecs_cluster)" \
+            --services "$(terraform output -raw ecs_service)" --query 'services[0].taskDefinition' --output text)
+          aws ecs describe-task-definition --task-definition "$running" --query taskDefinition > running.json
+          jq -S "[.containerDefinitions[] | $fields], {taskRoleArn, executionRoleArn, cpu, memory}" running.json > running.txt
+          planned=$(jq -c '[.resource_changes[] | select(.type == "aws_ecs_task_definition" and (.change.actions | index("create")))][0].change.after // empty' tfplan.json)
+          if [ -z "$planned" ]; then
+            echo "Terraform keeps the running task definition"
+            exit 0
+          fi
+          jq -S "(.container_definitions | fromjson | [.[] | $fields]),
+            {taskRoleArn: .task_role_arn, executionRoleArn: .execution_role_arn, cpu, memory}" <<< "$planned" > planned.txt
+          if ! diff running.txt planned.txt; then
+            echo "::error::$running differs from Terraform's task definition. Put the live values in the root first."
+            exit 1
+          fi
+
+      - name: Terraform apply
+        run: terraform apply -input=false tfplan
+
+      # Services often ignore Terraform's task definition, so move the service onto the exact revision this apply
+      # registered: never the family's latest, which another run could have registered.
+      - name: Roll the service onto this commit
+        if: inputs.kind == 'ecs'
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          cluster=$(terraform output -raw ecs_cluster)
+          service=$(terraform output -raw ecs_service)
+          family=$(terraform output -raw task_family)
+          revision=$(terraform show -json | jq -r --arg f "$family" '[.values.root_module | .. | objects
+            | select(.type? == "aws_ecs_task_definition" and .values.family? == $f) | .values.arn] | first // empty')
+          [ -n "$revision" ] || { echo "::error::No task definition of family $family in state"; exit 1; }
+          echo "Deploying $revision"
+          aws ecs update-service --cluster "$cluster" --service "$service" --task-definition "$revision" \
+            --query 'service.taskDefinition' --output text
+          aws ecs wait services-stable --cluster "$cluster" --services "$service"
+
+          # services-stable also passes after a circuit-breaker rollback, and can return a few seconds before the
+          # rollout reads COMPLETED, so check the new image is the one running.
+          for _ in $(seq 90); do
+            primary=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+              --query "services[0].deployments[?status=='PRIMARY'] | [0]")
+            state=$(jq -r .rolloutState <<< "$primary")
+            [ "$state" = "IN_PROGRESS" ] || break
+            sleep 10
+          done
+          images=$(aws ecs describe-task-definition --task-definition "$(jq -r .taskDefinition <<< "$primary")" \
+            --query "taskDefinition.containerDefinitions[].image" --output text)
+          echo "rolloutState=$state images=$images"
+          [ "$state" = "COMPLETED" ] && grep -qF "$IMAGE" <<< "$images"
+
+      # A failed code or configuration update keeps the old code without failing the apply.
+      - name: Check the functions updated
+        if: inputs.kind == 'lambda'
+        run: |
+          functions=$(terraform show -json | jq -r '[.values.root_module | .. | objects
+            | select(.type? == "aws_lambda_function") | .values.function_name] | unique | .[]')
+          for f in $functions; do
+            aws lambda wait function-updated-v2 --function-name "$f"
+            status=$(aws lambda get-function --function-name "$f" --query Configuration.LastUpdateStatus --output text)
+            echo "$f: $status"
+            [ "$status" = Successful ] || exit 1
+          done

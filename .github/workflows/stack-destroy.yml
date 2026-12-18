@@ -1,0 +1,107 @@
+name: Destroy a pull request stack
+
+# Destroys one pull request's pr-<hash> stack with the `branch` environment's role, then deletes its workspace.
+# The workspace goes only after a good destroy, so a failed destroy leaves its state for the next try.
+# Call it when a pull request closes. GitHub skips that event for a pull request with a merge conflict, so also
+# run stack-sweep.yml nightly.
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: The Terraform root, such as infra
+        required: true
+        type: string
+      pr_number:
+        description: The pull request whose stack to destroy
+        required: true
+        type: string
+      terraform_version:
+        required: false
+        type: string
+        default: 1.17.3
+    secrets:
+      git_credentials:
+        description: For private module sources (setup-git-credentials format)
+        required: false
+
+permissions: {}
+
+jobs:
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      workspace: ${{ steps.name.outputs.workspace }}
+    steps:
+      - name: Name the workspace
+        id: name
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::pr_number is a number"; exit 1; }
+          echo "workspace=pr-$(echo -n "$PR_NUMBER" | md5sum | head -c 8)" >> "$GITHUB_OUTPUT"
+
+  destroy:
+    needs: stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: branch
+    permissions:
+      id-token: write
+      contents: read
+    # stack-deploy.yml's group, so a destroy never runs during an apply.
+    concurrency:
+      group: stack-${{ github.repository }}-${{ needs.stack.outputs.workspace }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: eu-west-1
+      WORKSPACE: ${{ needs.stack.outputs.workspace }}
+      # A destroy uses no image, but an ECS root's variable must still validate.
+      TF_VAR_image_tag: ${{ needs.stack.outputs.workspace }}-${{ github.sha }}
+      HAS_GIT_CREDENTIALS: ${{ secrets.git_credentials != '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure git credentials
+        if: env.HAS_GIT_CREDENTIALS == 'true'
+        uses: de-vri-es/setup-git-credentials@5dd446b3857806f44ea73acf83c193190a385d63 # v2.2.0
+        with:
+          credentials: ${{ secrets.git_credentials }}
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        id: init
+        run: |
+          terraform init -input=false
+          all=$(terraform workspace list)
+          if sed 's/^[* ] *//' <<< "$all" | grep -qx "$WORKSPACE"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$WORKSPACE has no stack"
+          fi
+
+      # Fails if the workspace can't be selected, so a destroy never runs in another workspace.
+      - name: Destroy
+        if: steps.init.outputs.exists == 'true'
+        run: |
+          [[ "$WORKSPACE" =~ ^pr-[0-9a-f]{8}$ ]]
+          terraform workspace select "$WORKSPACE"
+          [ "$(terraform workspace show)" = "$WORKSPACE" ]
+          terraform destroy -input=false -auto-approve
+          terraform workspace select default
+          terraform workspace delete "$WORKSPACE"

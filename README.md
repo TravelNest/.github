@@ -133,6 +133,87 @@ On eligible default-branch and scheduled runs, each scanner emits a validated ma
 
 Using single-part `aws s3api put-object` (rather than `aws s3 cp`) enforces a strict write-only IAM boundary: the OIDC ingest role only needs `s3:PutObject` on its `<tier>/<repo>/*` prefix plus `kms:GenerateDataKey` and `kms:Encrypt` on the inbox KMS key, with **zero `kms:Decrypt`** (and zero `s3:GetObject`, `s3:ListBucket`, or `s3:DeleteObject`). High-level `aws s3 cp` automatically switches to multipart uploads on objects of 8 MiB or larger, which requires `kms:Decrypt` on SSE-KMS buckets; `aws s3api put-object` guarantees single-part uploads up to 5 GiB without needing decrypt permissions. All uploads specify `--server-side-encryption aws:kms` to satisfy the bucket's `DenyUnencryptedUploads` policy.
 
+## Reusable Terraform stack workflows
+
+Four workflows run a service's Terraform in CI and give each pull request its own short-lived stack. Each service repo calls them in a few lines. They hold no account IDs or role names: each job assumes the role in its GitHub environment's `AWS_DEPLOY_ROLE_ARN` variable. TravelNest/zero-trust `iam/modules/service-with-previews` makes those roles, and TravelNest/terraform `modules/preview/` holds the pull request stack modules.
+
+| Workflow | Runs on | GitHub environment | What it does |
+| --- | --- | --- | --- |
+| `stack-deploy.yml` with `workspace` | Push to the default branch | `development`, `production` | Builds and pushes the image (ECS), plans, refuses a plan that deletes anything but `allow_replace` types, applies, and rolls the ECS service onto the revision this apply registered. The first run copies in the state named in `legacy-state.conf`. |
+| `stack-deploy.yml` with `pr_number` | `pull_request` | `branch` | The same for the pull request's `pr-<hash>` workspace, where `<hash>` is the first 8 hex digits of the md5 of the PR number |
+| `stack-destroy.yml` | `pull_request` `closed` | `branch` | Destroys the pull request's stack, then deletes its workspace |
+| `stack-sweep.yml` | A nightly `schedule` | `branch` | Destroys the stacks of pull requests that are no longer open, and ECS stacks idle for 7 days. Scales ECS stacks idle for a day to 0. Fails closed |
+| `terraform-plan.yml` | `pull_request` | `plan` | Plans `development` or `production` read-only and comments the changed resources on the pull request |
+
+The Terraform root must:
+
+- use the S3 backend in `travelnest-terraform-state` with `key = "<service>"` and `workspace_key_prefix = "<service>/workspaces"`
+- for ECS, take `var.image_tag` (a commit SHA, or `pr-<hash>-<sha>`) and output `ecs_cluster`, `ecs_service` and `task_family`
+- for Lambda, read its code from `artifact_path`, which a build job in the caller uploads as `artifact_name`
+
+### Callers
+
+Pin each reference to a 40-character commit SHA of this repository. A job that calls a workflow must grant every permission the workflow's jobs ask for.
+
+```yaml
+# .github/workflows/deploy.yml
+on:
+  push:
+    branches: [master]
+permissions: {}
+jobs:
+  development:
+    name: Deploy - Development
+    permissions: { id-token: write, contents: read }
+    uses: TravelNest/.github/.github/workflows/stack-deploy.yml@<sha>
+    with: { service: <service>, working_directory: infra, workspace: development }
+    secrets: { git_credentials: "${{ secrets.TEST_PAT_CREDENTIALS }}" }
+  production:
+    name: Deploy - Production
+    needs: development
+    permissions: { id-token: write, contents: read }
+    uses: TravelNest/.github/.github/workflows/stack-deploy.yml@<sha>
+    with: { service: <service>, working_directory: infra, workspace: production }
+    secrets: { git_credentials: "${{ secrets.TEST_PAT_CREDENTIALS }}" }
+```
+
+```yaml
+# .github/workflows/pull_request_stack.yml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+permissions: {}
+jobs:
+  deploy:
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions: { id-token: write, contents: read }
+    uses: TravelNest/.github/.github/workflows/stack-deploy.yml@<sha>
+    with: { service: <service>, working_directory: infra, pr_number: "${{ github.event.pull_request.number }}" }
+  destroy:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions: { id-token: write, contents: read }
+    uses: TravelNest/.github/.github/workflows/stack-destroy.yml@<sha>
+    with: { working_directory: infra, pr_number: "${{ github.event.pull_request.number }}" }
+```
+
+```yaml
+# .github/workflows/stack_sweep.yml
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  sweep:
+    permissions: { id-token: write, contents: read, pull-requests: read }
+    uses: TravelNest/.github/.github/workflows/stack-sweep.yml@<sha>
+    with: { service: <service>, working_directory: infra }
+```
+
+For plans on pull requests, call `terraform-plan.yml` once per workspace with `permissions: { id-token: write, contents: read, pull-requests: write }`. Its role can read development's and production's state, so leave it out if that state holds secrets.
+
+Other inputs: `kind: lambda` with `artifact_name` and `artifact_path`; `build_context`, `dockerfile` and `build_secrets` (one `id=value` per line, for `RUN --mount=type=secret`); `image_repository` when development's and production's images aren't `service/<service>-{workspace}`; `check_running_task_definition` for a service's first move into CI; `allow_replace`; `terraform_version`.
+
 ## Pinning by 40-character commit SHA
 
 Every GitHub Action and reusable workflow reference must be pinned to a full 40-character commit SHA (never a tag or branch name). Resolve the current `master` commit SHA of `TravelNest/.github` before adding or updating a caller workflow:
