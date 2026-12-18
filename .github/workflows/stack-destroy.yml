@@ -52,7 +52,7 @@ jobs:
       contents: read
     # stack-deploy.yml's group, so a destroy never runs during an apply.
     concurrency:
-      group: stack-${{ github.repository }}-${{ needs.stack.outputs.workspace }}
+      group: stack-${{ github.repository }}-${{ inputs.working_directory }}-${{ needs.stack.outputs.workspace }}
       cancel-in-progress: false
     env:
       AWS_REGION: eu-west-1

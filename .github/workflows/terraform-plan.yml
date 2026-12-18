@@ -16,6 +16,16 @@ on:
         description: development or production
         required: true
         type: string
+      artifact_name:
+        description: "Lambda: a workflow artifact to download before the plan, such as the built function code"
+        required: false
+        type: string
+        default: ""
+      artifact_path:
+        description: "Lambda: where to put artifact_name"
+        required: false
+        type: string
+        default: ""
       terraform_version:
         required: false
         type: string
@@ -63,6 +73,12 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-west-1
 
+      - if: inputs.artifact_name != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.artifact_path }}
+
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: ${{ inputs.terraform_version }}
@@ -81,6 +97,10 @@ jobs:
           else
             legacy=$(awk -v ws="$WORKSPACE" '$1 == "legacy_state" && $3 == ws { print $2 }' legacy-state.conf 2> /dev/null || true)
             [ -n "$legacy" ] || { echo "::error::$WORKSPACE has no state and no legacy_state line"; exit 1; }
+            if grep -qE '^(move|forget|import) ' legacy-state.conf; then
+              echo "::error::legacy-state.conf has move, forget or import lines; plan after the state migration"
+              exit 1
+            fi
             aws s3 cp --quiet "$legacy" "$state"
           fi
           rm -rf .terraform/environment
