@@ -73,7 +73,7 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 | `run_node` | boolean | `false` | Run `opengrep` when JS/TS files exist (`osv-scanner` scans lockfiles automatically). |
 | `run_terraform` | boolean | `true` | Run `trivy config` (`HIGH`, `CRITICAL`) on Terraform and Dockerfiles. |
 | `fail_on_findings` | boolean | `false` | Observe mode when `false` (`continue-on-error: true`); enforce mode when `true`. |
-| `accept_aws_managed_keys` | boolean | `true` | Skip Trivy checks that only ask for a customer-managed KMS key (see below). PCI callers must set `false`. |
+| `accept_aws_managed_keys` | boolean | `true` | Skip Trivy and opengrep checks that only ask for a customer-managed KMS key (see below). PCI callers must set `false`. |
 | `upload_artifacts` | boolean | `false` | Upload 1-day scan report artifacts on eligible default-branch/schedule runs for `security-upload.yml`. |
 
 #### `security-upload.yml`
@@ -88,7 +88,7 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 
 ### AWS-managed encryption keys
 
-Outside PCI, encryption at rest with an AWS-managed key is enough. TravelNest decided this for the whole estate on 2026-12-17, because a customer-managed key adds cost and key-policy work without a real gain for these resources. So `trivy-config` skips the checks that only ask for a customer-managed key (some are `LOW` and listed so a severity change doesn't bring them back): CloudWatch Logs, DocumentDB, DynamoDB, EBS, ECR, RDS Performance Insights, Neptune, S3, SQS and SNS.
+Outside PCI, encryption at rest with an AWS-managed key is enough. TravelNest decided this for the whole estate on 2026-12-17, because a customer-managed key adds cost and key-policy work without a real gain for these resources. So `trivy-config` skips the checks that only ask for a customer-managed key (some are `LOW` and listed so a severity change doesn't bring them back): CloudWatch Logs, DocumentDB, DynamoDB, EBS, ECR, RDS Performance Insights, Neptune, S3, SQS and SNS. `opengrep` skips its three rules of the same kind: `aws-cloudwatch-log-group-unencrypted`, `aws-dynamodb-table-unencrypted` and `aws-lambda-environment-unencrypted`.
 
 These checks are not skipped:
 
