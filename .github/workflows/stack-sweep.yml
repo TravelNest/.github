@@ -41,12 +41,14 @@ permissions: {}
 jobs:
   sweep:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 15
     environment: branch
     permissions:
       id-token: write
       contents: read
       pull-requests: read
+    outputs:
+      doomed: ${{ steps.find.outputs.doomed }}
     # One sweep at a time per repository.
     concurrency:
       group: stack-sweep-${{ github.repository }}
@@ -99,7 +101,8 @@ jobs:
           echo "${#open[@]} open pull requests"
 
           terraform init -input=false > /dev/null
-          workspaces=$(terraform workspace list | sed 's/^[* ] *//' | grep -E '^pr-[0-9a-f]{8}$' || true)
+          all=$(terraform workspace list)
+          workspaces=$(sed 's/^[* ] *//' <<< "$all" | grep -E '^pr-[0-9a-f]{8}$' || true)
 
           now=$(date +%s)
           doomed=()
@@ -124,30 +127,63 @@ jobs:
                 --query service.serviceName --output text
             fi
           done
-          echo "doomed=${doomed[*]}" >> "$GITHUB_OUTPUT"
+          echo "doomed=$(printf '%s\n' "${doomed[@]}" | jq -Rsc 'split("\n") | map(select(test("^pr-[0-9a-f]{8}$")))')" >> "$GITHUB_OUTPUT"
 
-      # One at a time. A stack that fails keeps its workspace and state, and the job fails after trying the rest.
-      - name: Destroy them
-        if: steps.find.outputs.doomed != ''
-        env:
-          DOOMED: ${{ steps.find.outputs.doomed }}
-          SHA: ${{ github.sha }}
+  # Each destroy holds its workspace's group, the one stack-deploy.yml and stack-destroy.yml use, so it never runs
+  # during an apply. A stack that fails keeps its workspace and state for the next night.
+  destroy:
+    needs: sweep
+    if: needs.sweep.outputs.doomed != '[]' && needs.sweep.outputs.doomed != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: branch
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        workspace: ${{ fromJSON(needs.sweep.outputs.doomed) }}
+    concurrency:
+      group: stack-${{ github.repository }}-${{ matrix.workspace }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: eu-west-1
+      WORKSPACE: ${{ matrix.workspace }}
+      TF_VAR_image_tag: ${{ matrix.workspace }}-${{ github.sha }}
+      HAS_GIT_CREDENTIALS: ${{ secrets.git_credentials != '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure git credentials
+        if: env.HAS_GIT_CREDENTIALS == 'true'
+        uses: de-vri-es/setup-git-credentials@5dd446b3857806f44ea73acf83c193190a385d63 # v2.2.0
+        with:
+          credentials: ${{ secrets.git_credentials }}
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # Fails if the workspace can't be selected, so a destroy never runs in another workspace.
+      - name: Destroy
         run: |
-          failed=()
-          for ws in $DOOMED; do
-            [[ "$ws" =~ ^pr-[0-9a-f]{8}$ ]] || { failed+=("$ws"); continue; }
-            echo "::group::$ws"
-            if terraform workspace select "$ws" && [ "$(terraform workspace show)" = "$ws" ] \
-              && TF_VAR_image_tag="$ws-$SHA" terraform destroy -input=false -auto-approve \
-              && terraform workspace select default && terraform workspace delete "$ws"; then
-              echo "$ws destroyed"
-            else
-              failed+=("$ws")
-              terraform workspace select default || true
-            fi
-            echo "::endgroup::"
-          done
-          if [ "${#failed[@]}" -gt 0 ]; then
-            echo "::error::Not destroyed: ${failed[*]}"
-            exit 1
-          fi
+          [[ "$WORKSPACE" =~ ^pr-[0-9a-f]{8}$ ]]
+          terraform init -input=false
+          terraform workspace select "$WORKSPACE"
+          [ "$(terraform workspace show)" = "$WORKSPACE" ]
+          terraform destroy -input=false -auto-approve
+          terraform workspace select default
+          terraform workspace delete "$WORKSPACE"
