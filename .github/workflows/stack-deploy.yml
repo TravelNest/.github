@@ -7,6 +7,10 @@ name: Deploy a stack
 # The role comes from the environment's AWS_DEPLOY_ROLE_ARN variable. Roles: TravelNest/zero-trust
 # iam/modules/service-with-previews. Pull request stack modules: TravelNest/terraform modules/preview.
 #
+# With sbom_role_arn, a development or production deploy also uploads a CycloneDX SBOM per running digest (ECS image
+# digest, Lambda CodeSha256) to s3://tn-sec-sboms-038233125622/<tier>/<repo>/<sha256>.cdx.json, where TravelNest/secops
+# sbom-rescanner matches it to what runs.
+#
 # The root must use the S3 backend with workspace_key_prefix, and output ecs_cluster, ecs_service and task_family
 # (ECS, with ecs_service "" for a scheduled task). An ECS root takes var.image_tag: the commit SHA, or pr-<hash>-<sha>
 # for a stack.
@@ -76,6 +80,16 @@ on:
         required: false
         type: string
         default: 1.17.3
+      sbom_role_arn:
+        description: "The repo's ci-ingest role in 038233125622. Set it to upload a CycloneDX SBOM of each development or production deploy, keyed by the digest that runs, for sbom-rescanner"
+        required: false
+        type: string
+        default: ""
+      sbom_tier:
+        description: non-pci or pci
+        required: false
+        type: string
+        default: non-pci
     secrets:
       git_credentials:
         description: For private module sources, such as git@github.com:TravelNest/terraform (setup-git-credentials format)
@@ -353,4 +367,68 @@ jobs:
             status=$(aws lambda get-function --region "$region" --function-name "$f" --query Configuration.LastUpdateStatus --output text)
             echo "$f: $status"
             [ "$status" = Successful ] || exit 1
+          done
+
+      # Keyed by what AWS reports as running, so sbom-rescanner can match it: the ECR image digest, or each
+      # function's CodeSha256. Trivy reads ECR with the deploy role's docker login above.
+      - name: Make SBOMs
+        if: inputs.sbom_role_arn != '' && inputs.workspace != ''
+        continue-on-error: true # the deploy has landed; a missing SBOM shows up in sbom-rescanner
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          ARTIFACT_PATH: ${{ inputs.artifact_path }}
+          SBOM_DIR: ${{ runner.temp }}/sboms
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          trivy=$RUNNER_TEMP/trivy
+          mkdir -p "$SBOM_DIR"
+          if [ "$KIND" = ecs ]; then
+            ref=${IMAGE%:*}
+            digest=$(aws ecr describe-images --repository-name "${ref#*/}" --image-ids "imageTag=${IMAGE##*:}" \
+              --query 'imageDetails[0].imageDigest' --output text)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for $IMAGE"; exit 1; }
+            "$trivy" image --quiet --format cyclonedx --output "$SBOM_DIR/${digest#sha256:}.cdx.json" "$ref@$digest"
+            exit 0
+          fi
+          # The built function code when the caller downloads it, else the whole repo's lockfiles.
+          source=$GITHUB_WORKSPACE/${ARTIFACT_PATH:-.}
+          if [ -f "$source" ] && [[ "$source" == *.zip ]]; then
+            unzip -q "$source" -d "$RUNNER_TEMP/code"
+            source=$RUNNER_TEMP/code
+          fi
+          "$trivy" fs --quiet --format cyclonedx --output "$RUNNER_TEMP/code.cdx.json" "$source"
+          functions=$(terraform show -json | jq -r '[.values.root_module | .. | objects
+            | select(.type? == "aws_lambda_function" and .mode? == "managed") | .values.arn] | unique | .[]')
+          for f in $functions; do
+            sha=$(aws lambda get-function --region "$(cut -d: -f4 <<< "$f")" --function-name "$f" \
+              --query Configuration.CodeSha256 --output text | base64 -d | od -An -tx1 -v | tr -d ' \n')
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::No CodeSha256 for $f"; exit 1; }
+            cp "$RUNNER_TEMP/code.cdx.json" "$SBOM_DIR/$sha.cdx.json"
+          done
+
+      # Last, because it swaps the deploy role for the repo's write-only ci-ingest role.
+      - if: inputs.sbom_role_arn != '' && inputs.workspace != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ inputs.sbom_role_arn }}
+          aws-region: eu-west-1
+
+      - name: Upload the SBOMs
+        if: inputs.sbom_role_arn != '' && inputs.workspace != ''
+        continue-on-error: true
+        env:
+          SBOM_DIR: ${{ runner.temp }}/sboms
+          TIER: ${{ inputs.sbom_tier }}
+        run: |
+          [[ "$TIER" =~ ^(non-pci|pci)$ ]] || { echo "::error::sbom_tier is non-pci or pci"; exit 1; }
+          repo=${GITHUB_REPOSITORY#*/}
+          for file in "$SBOM_DIR"/*.cdx.json; do
+            [ -e "$file" ] || continue
+            key="$TIER/$repo/$(basename "$file")"
+            aws s3api put-object --bucket tn-sec-sboms-038233125622 --key "$key" --body "$file" \
+              --content-type application/json --server-side-encryption aws:kms > /dev/null
+            echo "Uploaded s3://tn-sec-sboms-038233125622/$key"
           done
