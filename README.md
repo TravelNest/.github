@@ -139,7 +139,7 @@ Four workflows run a service's Terraform in CI and give each pull request its ow
 
 | Workflow | Runs on | GitHub environment | What it does |
 | --- | --- | --- | --- |
-| `stack-deploy.yml` with `workspace` | Push to the default branch | `development`, `production` | Builds and pushes the image (ECS), plans, refuses a plan that deletes anything but `allow_replace` types, applies, and rolls the ECS service onto the revision this apply registered. The first run copies in the state named in `legacy-state.conf`. |
+| `stack-deploy.yml` with `workspace` | Push to the default branch | `development`, `production` | Builds and pushes the image (ECS), plans, refuses a plan that deletes anything but `allow_replace` types, applies, and rolls the ECS service onto the revision this apply registered. The first run copies in the state named in `legacy-state.conf`. With `sbom_role_arn` (the repo's `ci-ingest-<repo>` role), it then uploads a CycloneDX SBOM per running image digest or Lambda `CodeSha256`, which `sbom-rescanner` in TravelNest/secops matches to what runs. |
 | `stack-deploy.yml` with `pr_number` | `pull_request` | `branch` | The same for the pull request's `pr-<hash>` workspace, where `<hash>` is the first 8 hex digits of the md5 of the PR number |
 | `stack-destroy.yml` | `pull_request` `closed` | `branch` | Destroys the pull request's stack, then deletes its workspace |
 | `stack-sweep.yml` | A nightly `schedule` | `branch` | Destroys the stacks of pull requests that are no longer open, and ECS stacks idle for 7 days. Scales ECS stacks idle for a day to 0. Fails closed |
@@ -173,7 +173,11 @@ jobs:
     needs: development
     permissions: { id-token: write, contents: read }
     uses: TravelNest/.github/.github/workflows/stack-deploy.yml@<sha>
-    with: { service: <service>, working_directory: infra, workspace: production }
+    with:
+      service: <service>
+      working_directory: infra
+      workspace: production
+      sbom_role_arn: arn:aws:iam::038233125622:role/workloads/secops/production/ci-ingest-<repo>
     secrets: { git_credentials: "${{ secrets.TEST_PAT_CREDENTIALS }}" }
 ```
 
