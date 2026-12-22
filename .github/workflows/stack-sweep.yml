@@ -1,8 +1,8 @@
 name: Sweep pull request stacks
 
 # Run it nightly. It destroys the stack of every pull request that is no longer open (GitHub skips the close event for
-# a pull request with a merge conflict) and every stack idle for idle_destroy_days. For ECS, it also scales a stack
-# idle for a day to 0; the next push brings it back.
+# a pull request with a merge conflict), of every bot pull request untouched for bot_idle_hours, and every ECS stack
+# idle for idle_destroy_days. It also scales an ECS stack idle for a day to 0. The next push brings a stack back.
 # It fails closed: if it can't list every open pull request, it destroys nothing. It touches only workspaces named
 # pr-<8 hex digits>, never default, development or production, and deletes a workspace only after a good destroy.
 
@@ -27,6 +27,11 @@ on:
         required: false
         type: number
         default: 7
+      bot_idle_hours:
+        description: Destroy a bot's (Renovate, @secops) open pull request's stack after this many hours without activity
+        required: false
+        type: number
+        default: 3
       terraform_version:
         required: false
         type: string
@@ -59,6 +64,7 @@ jobs:
       SERVICE: ${{ inputs.service }}
       KIND: ${{ inputs.kind }}
       IDLE_DESTROY_DAYS: ${{ inputs.idle_destroy_days }}
+      BOT_IDLE_HOURS: ${{ inputs.bot_idle_hours }}
       HAS_GIT_CREDENTIALS: ${{ secrets.git_credentials != '' }}
     defaults:
       run:
@@ -90,13 +96,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          bot_cutoff=$(date -u -d "$BOT_IDLE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)
           open=()
+          idle_bot=()
           for page in $(seq 1 51); do
             [ "$page" -le 50 ] || { echo "::error::More than 5,000 open pull requests"; exit 1; }
             # A failed call stops the job (set -e), so a missing page never reads as a closed pull request.
-            numbers=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100&page=$page" --jq '.[].number')
-            [ -n "$numbers" ] || break
-            for n in $numbers; do open+=("pr-$(echo -n "$n" | md5sum | head -c 8)"); done
+            pulls=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100&page=$page" \
+              --jq '.[] | "\(.number) \(.user.type) \(.updated_at)"')
+            [ -n "$pulls" ] || break
+            while read -r number author_type updated_at; do
+              ws="pr-$(echo -n "$number" | md5sum | head -c 8)"
+              open+=("$ws")
+              if [ "$author_type" = Bot ] && [[ "$updated_at" < "$bot_cutoff" ]]; then idle_bot+=("$ws"); fi
+            done <<< "$pulls"
           done
           echo "${#open[@]} open pull requests"
 
@@ -109,6 +122,11 @@ jobs:
           for ws in $workspaces; do
             if ! printf '%s\n' "${open[@]}" | grep -qx "$ws"; then
               echo "$ws: pull request not open, destroying"
+              doomed+=("$ws")
+              continue
+            fi
+            if printf '%s\n' "${idle_bot[@]}" | grep -qx "$ws"; then
+              echo "$ws: idle bot pull request, destroying"
               doomed+=("$ws")
               continue
             fi
