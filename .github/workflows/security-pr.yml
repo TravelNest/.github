@@ -256,8 +256,10 @@ jobs:
           curl -fsSL -o /tmp/ruff.tar.gz "https://github.com/astral-sh/ruff/releases/download/0.17.6/ruff-x86_64-unknown-linux-gnu.tar.gz"
           echo "94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3  /tmp/ruff.tar.gz" | sha256sum -c -
           tar -xzf /tmp/ruff.tar.gz -C /tmp --strip-components=1
+          # Asserts are how pytest works, so S101 counts only outside test files.
+          test_asserts=(--extend-per-file-ignores '**/tests/**:S101,test_*.py:S101,*_test.py:S101,conftest.py:S101')
           rc=0
-          /tmp/ruff check --select S --output-format sarif --output-file /tmp/secops-reports/ruff.sarif.json . || rc=$?
+          /tmp/ruff check --select S "${test_asserts[@]}" --output-format sarif --output-file /tmp/secops-reports/ruff.sarif.json . || rc=$?
           if [ ! -s /tmp/secops-reports/ruff.sarif.json ] || ! jq empty /tmp/secops-reports/ruff.sarif.json >/dev/null 2>&1; then
             rm -f /tmp/secops-reports/ruff.sarif.json
           fi
@@ -307,7 +309,7 @@ jobs:
           fi
           git worktree add --quiet --detach /tmp/secops-base "$PR_BASE_SHA"
           base_rc=0
-          (cd /tmp/secops-base && /tmp/ruff check --select S --output-format sarif --output-file /tmp/secops-base-ruff.sarif.json .) || base_rc=$?
+          (cd /tmp/secops-base && /tmp/ruff check --select S "${test_asserts[@]}" --output-format sarif --output-file /tmp/secops-base-ruff.sarif.json .) || base_rc=$?
           if [ "$base_rc" -gt 1 ] || ! jq empty /tmp/secops-base-ruff.sarif.json; then
             echo "::error::ruff failed on the base commit with exit code ${base_rc}."
             exit 1
