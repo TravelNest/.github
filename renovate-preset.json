@@ -38,6 +38,15 @@
       "automerge": true
     },
     {
+      "description": "Keep callers on the current shared workflows, which carry security steps such as the SBOM upload",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["TravelNest/.github"],
+      "matchUpdateTypes": ["digest"],
+      "groupName": "non-major dependencies",
+      "schedule": ["before 6am on monday"],
+      "automerge": true
+    },
+    {
       "description": "Keep Terraform provider and module updates grouped and manually reviewed",
       "matchManagers": ["terraform", "terraform-version"],
       "groupName": "terraform dependencies",

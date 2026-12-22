@@ -7,7 +7,7 @@ name: Deploy a stack
 # The role comes from the environment's AWS_DEPLOY_ROLE_ARN variable. Roles: TravelNest/zero-trust
 # iam/modules/service-with-previews. Pull request stack modules: TravelNest/terraform modules/preview.
 #
-# With sbom_role_arn, a development or production deploy also uploads a CycloneDX SBOM per running digest (ECS image
+# Unless sbom_role_arn is none, a development or production deploy also uploads a CycloneDX SBOM per running digest (ECS image
 # digest, Lambda CodeSha256) to s3://tn-sec-sboms-038233125622/<tier>/<repo>/<sha256>.cdx.json, where TravelNest/secops
 # sbom-rescanner matches it to what runs.
 #
@@ -81,7 +81,7 @@ on:
         type: string
         default: 1.17.3
       sbom_role_arn:
-        description: "The repo's ci-ingest role in 038233125622. Set it to upload a CycloneDX SBOM of each development or production deploy, keyed by the digest that runs, for sbom-rescanner"
+        description: "The repo's ci-ingest role in 038233125622, which gets a CycloneDX SBOM of each development or production deploy, keyed by the digest that runs, for sbom-rescanner. Defaults to the role secops makes for each enrolled repo; set it to none to skip"
         required: false
         type: string
         default: ""
@@ -372,7 +372,7 @@ jobs:
       # Keyed by what AWS reports as running, so sbom-rescanner can match it: the ECR image digest, or each
       # function's CodeSha256. Trivy reads ECR with the deploy role's docker login above.
       - name: Make SBOMs
-        if: inputs.sbom_role_arn != '' && inputs.workspace != ''
+        if: inputs.sbom_role_arn != 'none' && inputs.workspace != ''
         continue-on-error: true # the deploy has landed; a missing SBOM shows up in sbom-rescanner
         env:
           IMAGE: ${{ steps.image.outputs.image }}
@@ -409,15 +409,16 @@ jobs:
           done
 
       # Last, because it swaps the deploy role for the repo's write-only ci-ingest role.
-      - if: inputs.sbom_role_arn != '' && inputs.workspace != ''
-        continue-on-error: true
+      - id: sbom_role
+        if: inputs.sbom_role_arn != 'none' && inputs.workspace != ''
+        continue-on-error: true # only repos enrolled in secops have the role
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          role-to-assume: ${{ inputs.sbom_role_arn }}
+          role-to-assume: ${{ inputs.sbom_role_arn || format('arn:aws:iam::038233125622:role/workloads/secops/production/ci-ingest-{0}', github.event.repository.name) }}
           aws-region: eu-west-1
 
       - name: Upload the SBOMs
-        if: inputs.sbom_role_arn != '' && inputs.workspace != ''
+        if: steps.sbom_role.outcome == 'success'
         continue-on-error: true
         env:
           SBOM_DIR: ${{ runner.temp }}/sboms
