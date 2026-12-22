@@ -10,6 +10,8 @@
   "automerge": false,
   "automergeType": "pr",
   "platformAutomerge": false,
+  "npmrc": "@buf:registry=https://buf.build/gen/npm/v1/",
+  "npmrcMerge": true,
   "hostRules": [
     {
       "description": "Private @travelnest npm packages; the token is an organisation secret in Mend",
@@ -23,6 +25,19 @@
       "matchHost": "https://pkgs.dev.azure.com/travelnest/",
       "username": "renovate",
       "password": "{{ secrets.AZURE_PYPI_TOKEN }}"
+    },
+    {
+      "description": "Generated gRPC clients on Buf, npm",
+      "hostType": "npm",
+      "matchHost": "https://buf.build/gen/npm/v1/",
+      "token": "{{ secrets.BUF_TOKEN }}"
+    },
+    {
+      "description": "Generated gRPC clients on Buf, Python",
+      "hostType": "pypi",
+      "matchHost": "https://buf.build/gen/python",
+      "username": "{{ secrets.BUF_USERNAME }}",
+      "password": "{{ secrets.BUF_TOKEN }}"
     }
   ],
   "vulnerabilityAlerts": {
