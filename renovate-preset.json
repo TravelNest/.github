@@ -10,6 +10,21 @@
   "automerge": false,
   "automergeType": "pr",
   "platformAutomerge": false,
+  "hostRules": [
+    {
+      "description": "Private @travelnest npm packages; the token is an organisation secret in Mend",
+      "hostType": "npm",
+      "matchHost": "registry.npmjs.org",
+      "token": "{{ secrets.NPM_READ_TOKEN }}"
+    },
+    {
+      "description": "Private tn-* Python packages; Azure ignores the username",
+      "hostType": "pypi",
+      "matchHost": "https://pkgs.dev.azure.com/travelnest/",
+      "username": "renovate",
+      "password": "{{ secrets.AZURE_PYPI_TOKEN }}"
+    }
+  ],
   "vulnerabilityAlerts": {
     "enabled": true,
     "minimumReleaseAge": "0 days",
