@@ -69,7 +69,7 @@ If a repository only needs PR scanning without S3 ingestion, omit the `security-
 
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
-| `run_python` | boolean | `true` | Run `ruff` `S` security rules (and `opengrep`) when `*.py` files exist. |
+| `run_python` | boolean | `true` | Run `ruff` `S` security rules (and `opengrep`) when `*.py` files exist. Asserts in test files (`S101`) are ignored. |
 | `run_node` | boolean | `false` | Run `opengrep` when JS/TS files exist (`osv-scanner` scans lockfiles automatically). |
 | `run_terraform` | boolean | `true` | Run `trivy config` (`HIGH`, `CRITICAL`) on Terraform and Dockerfiles. |
 | `fail_on_findings` | boolean | `false` | Observe mode when `false` (`continue-on-error: true`); enforce mode when `true`. |
