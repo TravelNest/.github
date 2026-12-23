@@ -51,6 +51,20 @@
     "schedule": ["before 6am on monday"],
     "automerge": true
   },
+  "customManagers": [
+    {
+      "description": "Track shared workflow pins that have no # master comment, which the github-actions manager skips",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": [
+        "TravelNest/\\.github/\\.github/workflows/[\\w.-]+@(?<currentDigest>[0-9a-f]{40})[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "depNameTemplate": "TravelNest/.github",
+      "packageNameTemplate": "https://github.com/TravelNest/.github",
+      "currentValueTemplate": "master",
+      "datasourceTemplate": "git-refs"
+    }
+  ],
   "packageRules": [
     {
       "description": "Group and auto-merge non-major app, container, and GitHub Actions updates weekly when required CI checks pass",
@@ -69,11 +83,13 @@
     },
     {
       "description": "Keep callers on the current shared workflows, which carry security steps such as the SBOM upload",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": ["TravelNest/.github"],
+      "matchManagers": ["github-actions", "custom.regex"],
+      "matchDepNames": ["TravelNest/.github"],
       "matchUpdateTypes": ["digest"],
-      "groupName": "non-major dependencies",
-      "schedule": ["before 6am on monday"],
+      "groupName": "shared workflows",
+      "schedule": ["at any time"],
+      "minimumReleaseAge": "0 days",
+      "prConcurrentLimit": 0,
       "automerge": true
     },
     {
