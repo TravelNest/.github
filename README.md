@@ -112,7 +112,7 @@ On `pull_request` events that target the repository's default branch, each scann
 | --- | --- |
 | `gitleaks` | Scans only the pull request's commits (`--log-opts=<base>..<head>`), then the lines the pull request adds (`git diff <base> HEAD`), which also covers lines added while resolving a merge commit. |
 | `opengrep` | Runs with `--baseline-commit <base>`. |
-| `osv-scanner` | Scans the base commit in a separate worktree. A finding is new if its key (ecosystem, package name and vulnerability ID) appears more times than in the base scan. |
+| `osv-scanner` | Scans the base commit in a separate worktree. A finding is new if its key (ecosystem, package name and vulnerability ID) appears more times than in the base scan. New findings pass with a warning when the pull request lowers the total number of findings and none of the new ones is critical (score 9 or more, or no score). |
 | `ruff-security`, `zizmor` | Scans the base commit in a separate worktree. A finding is new if its key (rule ID and file path) appears more times than in the base scan. |
 | `trivy-config` | Scans the base commit in a separate worktree. A finding is new if its key (check ID, target file and cause resource) appears more times than in the base scan. |
 

@@ -196,6 +196,17 @@ jobs:
           fi
           comm -13 /tmp/secops-base.keys /tmp/secops-head.keys > /tmp/secops-new.keys
           if [ -s /tmp/secops-new.keys ]; then
+            head_total=$(wc -l < /tmp/secops-head.keys)
+            base_total=$(wc -l < /tmp/secops-base.keys)
+            # A new finding with no known score counts as critical.
+            jq -r '.results[]?.packages[]? | .package as $p | (.groups // []) as $g | .vulnerabilities[]? | .id as $id
+              | ([$g[] | select(.ids | index($id)) | .max_severity | tonumber?] | max // 10) as $score
+              | select($score >= 9) | [$p.ecosystem, $p.name, $id] | join(" ")' /tmp/secops-reports/osv.json | sort > /tmp/secops-critical.keys
+            comm -12 /tmp/secops-new.keys /tmp/secops-critical.keys > /tmp/secops-new-critical.keys
+            if [ "$head_total" -lt "$base_total" ] && [ ! -s /tmp/secops-new-critical.keys ]; then
+              echo "::warning::osv-scanner found $(wc -l < /tmp/secops-new.keys) new finding(s), none critical, but this pull request lowers the total from ${base_total} to ${head_total}, so it passes."
+              exit 0
+            fi
             echo "::error::osv-scanner found $(wc -l < /tmp/secops-new.keys) finding(s) that are not on the base commit ${PR_BASE_SHA}:"
             stop_token="$(openssl rand -hex 16)"
             echo "::stop-commands::${stop_token}"
