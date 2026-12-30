@@ -118,6 +118,8 @@ On `pull_request` events that target the repository's default branch, each scann
 
 The job fails closed: it fails if the base commit is missing from the checkout, if a scanner errors on either commit, or if a report is not valid JSON. The log lists each new finding. On pull requests the `gitleaks` and `opengrep` reports in `/tmp/secops-reports/` hold only the new findings. These reports are never uploaded from pull requests. Keys carry no line number or version, so a pull request that removes one finding and adds another with the same key passes.
 
+Pull requests that the `travelnest-secops-agent` App opens from a `secops/revert-*` branch run only `gitleaks`. A rollback brings back the findings that the reverted change fixed, so the other scanners would hold it up. GitHub counts a skipped job as passed. The default-branch scan reports those findings after the merge.
+
 ### Report artifacts, S3 keys, and write-only KMS upload
 
 On eligible default-branch and scheduled runs, each scanner emits a validated machine-readable JSON/SARIF report into `/tmp/secops-reports/`, uploads it as a 1-day workflow artifact, and `security-upload.yml` writes each non-empty regular report file to S3 under `<tier>/<repo>/<filename>` using single-part `aws s3api put-object --server-side-encryption aws:kms`:

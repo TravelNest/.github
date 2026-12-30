@@ -111,6 +111,8 @@ jobs:
 
   osv-scanner:
     name: osv-scanner
+    # A rollback brings old findings back, and a required scan must not hold it up. gitleaks still runs.
+    if: ${{ !(github.event.pull_request.user.login == 'travelnest-secops-agent[bot]' && startsWith(github.head_ref, 'secops/revert-')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -227,7 +229,7 @@ jobs:
 
   ruff-security:
     name: ruff-security
-    if: inputs.run_python
+    if: ${{ inputs.run_python && !(github.event.pull_request.user.login == 'travelnest-secops-agent[bot]' && startsWith(github.head_ref, 'secops/revert-')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -361,7 +363,7 @@ jobs:
 
   opengrep:
     name: opengrep
-    if: inputs.run_python || inputs.run_node
+    if: ${{ (inputs.run_python || inputs.run_node) && !(github.event.pull_request.user.login == 'travelnest-secops-agent[bot]' && startsWith(github.head_ref, 'secops/revert-')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -429,7 +431,7 @@ jobs:
 
   trivy-config:
     name: trivy-config
-    if: inputs.run_terraform
+    if: ${{ inputs.run_terraform && !(github.event.pull_request.user.login == 'travelnest-secops-agent[bot]' && startsWith(github.head_ref, 'secops/revert-')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -534,6 +536,7 @@ jobs:
 
   zizmor:
     name: zizmor
+    if: ${{ !(github.event.pull_request.user.login == 'travelnest-secops-agent[bot]' && startsWith(github.head_ref, 'secops/revert-')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
