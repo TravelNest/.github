@@ -545,6 +545,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        id: head
         continue-on-error: true
         with:
           path: head
@@ -565,9 +566,9 @@ jobs:
           path: shared
           sparse-checkout: .github/scripts
           persist-credentials: false
-      # Without the base, every service would look new.
+      # With only one side, every service would look new or none would.
       - name: Check the setup of new services
-        if: ${{ steps.base.outcome == 'success' }}
+        if: ${{ steps.head.outcome == 'success' && steps.base.outcome == 'success' }}
         continue-on-error: true
         run: python3 -I shared/.github/scripts/service_readiness.py base head
 

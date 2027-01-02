@@ -158,16 +158,20 @@ def _attribute(body: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _points_at(block: Block, targets: set[str], name: str, folder: Folder) -> bool:
+def _points_at(block: Block, workload: Block, targets: set[str], name: str, folder: Folder) -> bool:
     """Say whether a block names the workload, by reference or by the same name expression."""
-    return bool(folder.references(block.body) & targets) or bool(name and name.strip('"') in block.body)
+    if folder.references(block.body) & targets:
+        return True
+    if GENERIC_NAME.match(name):
+        loop = _attribute(workload.body, "for_each")
+        return bool(loop) and _attribute(block.body, "for_each") == loop
+    return bool(name) and name.strip('"') in block.body
 
 
 def missing_setup(workload: Block, folder: Folder) -> list[str]:
     body = workload.body
     linked = folder.references(body, through=workload.kind == "ecs")
     name = _attribute(body, "function_name") or _attribute(body, "name")
-    name = "" if GENERIC_NAME.match(name) else name
     queues = {a for a in folder.references(body) if a.startswith("aws_sqs_queue.")}
     consumers = [
         b for b in folder.of_type("aws_lambda_event_source_mapping", "aws_lambda_function_event_invoke_config")
@@ -178,7 +182,7 @@ def missing_setup(workload: Block, folder: Folder) -> list[str]:
 
     missing = []
     alarms = folder.of_type("aws_cloudwatch_metric_alarm")
-    if not any(_points_at(a, {workload.address} | queues, name, folder) for a in alarms):
+    if not any(_points_at(a, workload, {workload.address} | queues, name, folder) for a in alarms):
         missing.append("a failure alarm (aws_cloudwatch_metric_alarm on its errors or its dead-letter queue)")
 
     if workload.address.startswith("module.") and workload.kind == "ecs":
@@ -189,7 +193,7 @@ def missing_setup(workload: Block, folder: Folder) -> list[str]:
         return missing
 
     log_groups = [b for b in folder.of_type("aws_cloudwatch_log_group") if "retention_in_days" in b.body]
-    if not any(g.address in linked or _points_at(g, {workload.address}, name, folder) for g in log_groups):
+    if not any(g.address in linked or _points_at(g, workload, {workload.address}, name, folder) for g in log_groups):
         missing.append("log expiry (aws_cloudwatch_log_group with retention_in_days)")
 
     if workload.address.startswith("aws_ecs_service."):
