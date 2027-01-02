@@ -86,9 +86,11 @@ class ServiceReadinessTest(unittest.TestCase):
         self.assertIn("failure alarm", self.check({"main.tf": FUNCTION + alarm}))
 
     def test_an_alarm_that_shares_only_a_loop_key_does_not_count(self):
-        alarm = 'resource "aws_cloudwatch_metric_alarm" "x" { alarm_name = each.key }'
-        function = FUNCTION.replace("function_name = local.name", "function_name = each.key")
-        self.assertIn("failure alarm", self.check({"main.tf": function + alarm}))
+        loop = "for_each = local.functions\n  "
+        function = FUNCTION.replace("function_name = local.name", loop + "function_name = each.key")
+        alarm = 'resource "aws_cloudwatch_metric_alarm" "x" {\n  %salarm_name = each.key\n}'
+        self.assertIn("failure alarm", self.check({"main.tf": function + alarm % ""}))
+        self.assertNotIn("failure alarm", self.check({"main.tf": function + alarm % loop}))
 
     def test_an_ecs_module_needs_rollback_and_narrow_egress(self):
         service = """
