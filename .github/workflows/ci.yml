@@ -27,6 +27,9 @@ jobs:
           set -euo pipefail
           jq empty renovate-preset.json
           ruby -ryaml -e 'ARGV.each { |f| YAML.safe_load_file(f); puts "OK: #{f}" }' .github/workflows/*.yml
+      - name: Test the workflow scripts
+        working-directory: .github/scripts
+        run: python3 -m unittest
       - name: Install and run zizmor
         run: |
           set -euo pipefail

@@ -120,6 +120,20 @@ The job fails closed: it fails if the base commit is missing from the checkout, 
 
 Pull requests that the `travelnest-secops-agent` App opens from a `secops/revert-*` branch run only `gitleaks`. A rollback brings back the findings that the reverted change fixed, so the other scanners would hold it up. GitHub counts a skipped job as passed. The default-branch scan reports those findings after the merge.
 
+### New services need their full setup
+
+On pull requests, the `service-readiness` job looks for Lambda functions and ECS services that the pull request adds. It warns about each one that misses part of its setup:
+
+- a CloudWatch alarm on its failures or its dead-letter queue
+- a log group with an expiry
+- its own role, with a permissions boundary
+- its own security group, not the shared `development` or `production` group
+- for ECS, automatic rollback
+
+It **only warns** and never blocks a merge. Existing services, renames, moves and preview stacks are left alone.
+
+The job reads Terraform source in the service's own folder (`.github/scripts/service_readiness.py`), not a plan. So it warns about an alarm that lives in another folder or in Grafana, and it can't see a role that comes in as a variable. The nightly check in TravelNest/secops reads the same controls from live AWS.
+
 ### Report artifacts, S3 keys, and write-only KMS upload
 
 On eligible default-branch and scheduled runs, each scanner emits a validated machine-readable JSON/SARIF report into `/tmp/secops-reports/`, uploads it as a 1-day workflow artifact, and `security-upload.yml` writes each non-empty regular report file to S3 under `<tier>/<repo>/<filename>` using single-part `aws s3api put-object --server-side-encryption aws:kms`:
