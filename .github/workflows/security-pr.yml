@@ -534,6 +534,35 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
+  service-readiness:
+    name: service-readiness
+    if: ${{ inputs.run_terraform && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    continue-on-error: true # Warns only. The nightly live check in TravelNest/secops covers what this can't see.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: head
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      # This workflow's own repository, at the commit the caller pinned.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: shared
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check the setup of new services
+        run: python3 -I shared/.github/scripts/service_readiness.py base head
+
   zizmor:
     name: zizmor
     if: ${{ !(github.event.pull_request.user.login == 'travelnest-secops-agent[bot]' && startsWith(github.head_ref, 'secops/revert-')) }}
