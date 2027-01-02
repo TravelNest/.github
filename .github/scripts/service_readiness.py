@@ -18,6 +18,8 @@ HEADER = re.compile(
 REFERENCE = re.compile(r"\b(?:(data)\.)?((?:aws_\w+|local|module)\.[\w-]+)")
 SKIPPED = re.compile(r'"(?:\\.|[^"\\])*"|#[^\n]*|//[^\n]*|/\*.*?\*/|<<[-~]?(\w+)\n.*?\n[ \t]*\1\b', re.DOTALL)
 COMMENT = re.compile(r'("(?:\\.|[^"\\\n])*")|#[^\n]*|(?<!:)//[^\n]*')
+# Names too common to tie an alarm to one workload.
+GENERIC_NAME = re.compile(r'"?(?:\$\{)?(?:var\.name|each\.(?:key|value)[\w.]*)\}?"?$')
 SHARED_GROUP = re.compile(
     r'(?:\bname\s*=\s*|\bvalues\s*=\s*\[\s*)'
     r'(?:"(?:development|production|default)"|(?:var|local)\.env(?:ironment)?\b)'
@@ -64,7 +66,7 @@ def _block_end(text: str, start: int) -> int:
 def read_blocks(root: Path) -> list[Block]:
     blocks = []
     for path in sorted(root.rglob("*.tf")):
-        if ".terraform" in path.parts or path.is_symlink():
+        if ".terraform" in path.parts or path.is_symlink() or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         relative = path.relative_to(root)
@@ -165,8 +167,7 @@ def missing_setup(workload: Block, folder: Folder) -> list[str]:
     body = workload.body
     linked = folder.references(body, through=workload.kind == "ecs")
     name = _attribute(body, "function_name") or _attribute(body, "name")
-    # var.name is too common to tie an alarm to this workload.
-    name = "" if name == "var.name" else name
+    name = "" if GENERIC_NAME.match(name) else name
     queues = {a for a in folder.references(body) if a.startswith("aws_sqs_queue.")}
     consumers = [
         b for b in folder.of_type("aws_lambda_event_source_mapping", "aws_lambda_function_event_invoke_config")
